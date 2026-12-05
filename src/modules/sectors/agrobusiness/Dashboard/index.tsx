@@ -7,4 +7,4 @@
 // Clé d'isolation obligatoire : (company_id + sector_slug='agrobusiness')
 // =============================================================================
 
-export { default, Dashboard } from '../../../../pages/dashboard/DashboardPage'
+export { default, default as Dashboard } from '../../../../pages/dashboard/agrobusiness/AgroDashboardPage'

@@ -1232,6 +1232,100 @@ export const MODULE_REGISTRY: Record<string, SectorModuleConfig> = {
     sectorSlugs: ['flotte-geolocalisation', 'flotte', 'geolocalisation'],
     group: 'admin',
   },
+
+  // ══════════════════════════════════════════════════════════════════════
+  // MODULES SPÉCIFIQUES — AGRO-BUSINESS & ÉLEVAGE (ERP AGRICOLE)
+  // ══════════════════════════════════════════════════════════════════════
+
+  'agro_exploitations': {
+    id: 'agro_exploitations',
+    label: 'Exploitations & Installations',
+    icon: 'Sprout',
+    path: 'exploitations',
+    isCommon: false,
+    sectorSlugs: ['agrobusiness'],
+    group: 'commercial',
+  },
+
+  'agro_calendrier': {
+    id: 'agro_calendrier',
+    label: 'Calendrier & Tâches',
+    icon: 'Calendar',
+    path: 'calendrier-taches',
+    isCommon: false,
+    sectorSlugs: ['agrobusiness'],
+    group: 'gestion',
+  },
+
+  'agro_agriculture': {
+    id: 'agro_agriculture',
+    label: 'Agriculture & Parcelles',
+    icon: 'Sprout',
+    path: 'agriculture',
+    isCommon: false,
+    sectorSlugs: ['agrobusiness'],
+    group: 'commercial',
+  },
+
+  'agro_aviculture': {
+    id: 'agro_aviculture',
+    label: 'Aviculture (Chair & Ponte)',
+    icon: 'Layers',
+    path: 'aviculture',
+    isCommon: false,
+    sectorSlugs: ['agrobusiness'],
+    group: 'commercial',
+  },
+
+  'agro_pisciculture': {
+    id: 'agro_pisciculture',
+    label: 'Pisciculture & Bassins',
+    icon: 'Fish',
+    path: 'pisciculture',
+    isCommon: false,
+    sectorSlugs: ['agrobusiness'],
+    group: 'commercial',
+  },
+
+  'agro_elevages': {
+    id: 'agro_elevages',
+    label: 'Porcs, Santé & Espèces',
+    icon: 'ClipboardList',
+    path: 'elevages',
+    isCommon: false,
+    sectorSlugs: ['agrobusiness'],
+    group: 'commercial',
+  },
+
+  'agro_operations': {
+    id: 'agro_operations',
+    label: 'Aliments, Transfo, Matériel & RH',
+    icon: 'Wrench',
+    path: 'operations',
+    isCommon: false,
+    sectorSlugs: ['agrobusiness'],
+    group: 'gestion',
+  },
+
+  'agro_liaisons': {
+    id: 'agro_liaisons',
+    label: 'Ventes & Charges Agro',
+    icon: 'Wallet',
+    path: 'liaisons-financieres',
+    isCommon: false,
+    sectorSlugs: ['agrobusiness'],
+    group: 'finance',
+  },
+
+  'agro_rentabilite': {
+    id: 'agro_rentabilite',
+    label: 'Rentabilité & Consolidation',
+    icon: 'Scale',
+    path: 'rentabilite',
+    isCommon: false,
+    sectorSlugs: ['agrobusiness'],
+    group: 'finance',
+  },
 }
 
 

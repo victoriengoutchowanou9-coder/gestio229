@@ -232,6 +232,18 @@ const FlotteInspectionsPage    = safeLazy(() => import('./pages/dashboard/flotte
 const FlotteRapportsPage       = safeLazy(() => import('./pages/dashboard/flotte/FlotteRapportsPage'))
 const FlotteIntegrationsGpsPage = safeLazy(() => import('./pages/dashboard/flotte/FlotteIntegrationsGpsPage'))
 const FlotteParametresGpsPage  = safeLazy(() => import('./pages/dashboard/flotte/FlotteParametresGpsPage'))
+// ── Agro-Business & Élevage (ERP Agricole) ──
+const AgroExploitationsPage    = safeLazy(() => import('./pages/dashboard/agrobusiness/AgroExploitationsPage'))
+const AgroCalendrierTachesPage = safeLazy(() => import('./pages/dashboard/agrobusiness/AgroCalendrierTachesPage'))
+const AgroStocksRegistresPage  = safeLazy(() => import('./pages/dashboard/agrobusiness/AgroStocksRegistresPage'))
+const AgroAgriculturePage      = safeLazy(() => import('./pages/dashboard/agrobusiness/AgroAgriculturePage'))
+const AgroAviculturePage       = safeLazy(() => import('./pages/dashboard/agrobusiness/AgroAviculturePage'))
+const AgroPisciculturePage     = safeLazy(() => import('./pages/dashboard/agrobusiness/AgroPisciculturePage'))
+const AgroPorcsEtEspecesPage   = safeLazy(() => import('./pages/dashboard/agrobusiness/AgroPorcsEtEspecesPage'))
+const AgroOperationsPage       = safeLazy(() => import('./pages/dashboard/agrobusiness/AgroOperationsPage'))
+const AgroLiaisonsPage         = safeLazy(() => import('./pages/dashboard/agrobusiness/AgroLiaisonsPage'))
+const AgroRentabilitePage      = safeLazy(() => import('./pages/dashboard/agrobusiness/AgroRentabilitePage'))
+const AgroDashboardPage        = safeLazy(() => import('./pages/dashboard/agrobusiness/AgroDashboardPage'))
 
 // ─── Loader / Spinner ───────────────────────────────────────────────────────
 
@@ -340,6 +352,9 @@ const SectorAwareDashboard: React.FC = () => {
   if (clean === 'pharmacie' || clean === 'depot-medical' || clean === 'pharmacie-depot') {
     return <PharmacieDashboardPage />
   }
+  if (clean === 'agrobusiness' || clean === 'agro' || clean === 'agro-business') {
+    return <AgroDashboardPage />
+  }
   return <DashboardPage />
 }
 
@@ -368,6 +383,9 @@ const SectorAwareStocks: React.FC = () => {
   }
   if (clean === 'pharmacie' || clean === 'depot-medical' || clean === 'pharmacie-depot') {
     return <PharmacieStocksLotsPage />
+  }
+  if (clean === 'agrobusiness' || clean === 'agro' || clean === 'agro-business') {
+    return <AgroStocksRegistresPage />
   }
   return <StocksPage />
 }
@@ -829,6 +847,16 @@ const AppRoutes: React.FC = () => {
         <Route path="rapports-flotte"  element={<ModuleGuard moduleId="flotte_rapports"><FlotteRapportsPage /></ModuleGuard>} />
         <Route path="integrations-gps" element={<ModuleGuard moduleId="flotte_integrations"><FlotteIntegrationsGpsPage /></ModuleGuard>} />
         <Route path="parametres-gps"   element={<ModuleGuard moduleId="flotte_parametres"><FlotteParametresGpsPage /></ModuleGuard>} />
+        {/* ── Modules Agro-Business & Élevage ── */}
+        <Route path="exploitations"     element={<ModuleGuard moduleId="agro_exploitations"><AgroExploitationsPage /></ModuleGuard>} />
+        <Route path="calendrier-taches" element={<ModuleGuard moduleId="agro_calendrier"><AgroCalendrierTachesPage /></ModuleGuard>} />
+        <Route path="agriculture"       element={<ModuleGuard moduleId="agro_agriculture"><AgroAgriculturePage /></ModuleGuard>} />
+        <Route path="aviculture"        element={<ModuleGuard moduleId="agro_aviculture"><AgroAviculturePage /></ModuleGuard>} />
+        <Route path="pisciculture"      element={<ModuleGuard moduleId="agro_pisciculture"><AgroPisciculturePage /></ModuleGuard>} />
+        <Route path="elevages"          element={<ModuleGuard moduleId="agro_elevages"><AgroPorcsEtEspecesPage /></ModuleGuard>} />
+        <Route path="operations"        element={<ModuleGuard moduleId="agro_operations"><AgroOperationsPage /></ModuleGuard>} />
+        <Route path="liaisons-financieres" element={<ModuleGuard moduleId="agro_liaisons"><AgroLiaisonsPage /></ModuleGuard>} />
+        <Route path="rentabilite"       element={<ModuleGuard moduleId="agro_rentabilite"><AgroRentabilitePage /></ModuleGuard>} />
       </Route>
 
       {/* Route directe normalisée Caisse Universelle /app/:companyId/secteur/:sectorKey/caisse */}
@@ -1013,6 +1041,16 @@ const AppRoutes: React.FC = () => {
         <Route path="rapports-flotte"  element={<ModuleGuard moduleId="flotte_rapports"><FlotteRapportsPage /></ModuleGuard>} />
         <Route path="integrations-gps" element={<ModuleGuard moduleId="flotte_integrations"><FlotteIntegrationsGpsPage /></ModuleGuard>} />
         <Route path="parametres-gps"   element={<ModuleGuard moduleId="flotte_parametres"><FlotteParametresGpsPage /></ModuleGuard>} />
+        {/* ── Modules Agro-Business & Élevage ── */}
+        <Route path="exploitations"     element={<ModuleGuard moduleId="agro_exploitations"><AgroExploitationsPage /></ModuleGuard>} />
+        <Route path="calendrier-taches" element={<ModuleGuard moduleId="agro_calendrier"><AgroCalendrierTachesPage /></ModuleGuard>} />
+        <Route path="agriculture"       element={<ModuleGuard moduleId="agro_agriculture"><AgroAgriculturePage /></ModuleGuard>} />
+        <Route path="aviculture"        element={<ModuleGuard moduleId="agro_aviculture"><AgroAviculturePage /></ModuleGuard>} />
+        <Route path="pisciculture"      element={<ModuleGuard moduleId="agro_pisciculture"><AgroPisciculturePage /></ModuleGuard>} />
+        <Route path="elevages"          element={<ModuleGuard moduleId="agro_elevages"><AgroPorcsEtEspecesPage /></ModuleGuard>} />
+        <Route path="operations"        element={<ModuleGuard moduleId="agro_operations"><AgroOperationsPage /></ModuleGuard>} />
+        <Route path="liaisons-financieres" element={<ModuleGuard moduleId="agro_liaisons"><AgroLiaisonsPage /></ModuleGuard>} />
+        <Route path="rentabilite"       element={<ModuleGuard moduleId="agro_rentabilite"><AgroRentabilitePage /></ModuleGuard>} />
       </Route>
 
       {/* Rétrocompatibilité /dashboard */}

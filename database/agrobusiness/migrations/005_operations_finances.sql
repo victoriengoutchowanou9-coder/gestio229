@@ -1,0 +1,6 @@
+-- ==============================================================================
+-- SOUS-LOGICIEL : AGRO-BUSINESS & ÉLEVAGE (`agrobusiness`)
+-- Migration 005 : Alimentation/Formulation, Transformation, Matériel, RH Terrain
+-- et Liaisons Financières Multi-Ateliers Anti-Double Enregistrement.
+-- Voir le script complet exécutable dans : database/M093_agrobusiness_operations_finances.sql
+-- ==============================================================================

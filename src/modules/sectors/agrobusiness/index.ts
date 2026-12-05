@@ -10,6 +10,15 @@ export const SECTOR_MANIFEST = {
   category: 'Agriculture & Élevage',
   modules: [
     'Dashboard',
+    'Exploitations',
+    'CalendrierTaches',
+    'Agriculture',
+    'Aviculture',
+    'Pisciculture',
+    'Elevages',
+    'Operations',
+    'Liaisons',
+    'Rentabilite',
     'Vente',
     'Stocks',
     'Caisse',
@@ -22,6 +31,15 @@ export const SECTOR_MANIFEST = {
 }
 
 export { default as Dashboard } from './Dashboard'
+export { default as Exploitations } from '../../../pages/dashboard/agrobusiness/AgroExploitationsPage'
+export { default as CalendrierTaches } from '../../../pages/dashboard/agrobusiness/AgroCalendrierTachesPage'
+export { default as Agriculture } from '../../../pages/dashboard/agrobusiness/AgroAgriculturePage'
+export { default as Aviculture } from '../../../pages/dashboard/agrobusiness/AgroAviculturePage'
+export { default as Pisciculture } from '../../../pages/dashboard/agrobusiness/AgroPisciculturePage'
+export { default as Elevages } from '../../../pages/dashboard/agrobusiness/AgroPorcsEtEspecesPage'
+export { default as Operations } from '../../../pages/dashboard/agrobusiness/AgroOperationsPage'
+export { default as Liaisons } from '../../../pages/dashboard/agrobusiness/AgroLiaisonsPage'
+export { default as Rentabilite } from '../../../pages/dashboard/agrobusiness/AgroRentabilitePage'
 export { default as Vente } from './Vente'
 export { default as Stocks } from './Stocks'
 export { default as Caisse } from './Caisse'

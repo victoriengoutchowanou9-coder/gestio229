@@ -1,0 +1,5 @@
+-- ==============================================================================
+-- SOUS-LOGICIEL : AGRO-BUSINESS & ÉLEVAGE (`agrobusiness`)
+-- Migration 006 : Rentabilité par atelier/lot/campagne & consolidation exploitation
+-- Voir le script complet exécutable dans : database/M094_agrobusiness_rentabilite_consolidee.sql
+-- ==============================================================================

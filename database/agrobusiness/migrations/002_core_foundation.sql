@@ -1,0 +1,6 @@
+-- ==============================================================================
+-- SOUS-LOGICIEL : AGRO-BUSINESS & ÉLEVAGE (`agrobusiness`)
+-- Migration 002 : Socle commun Exploitations, Ateliers, Installations, Lots,
+-- Unités configurables, Mouvements/Traçabilité, Transferts & Calendrier/Tâches.
+-- Voir le script complet exécutable dans : database/M090_agrobusiness_core_foundation.sql
+-- ==============================================================================

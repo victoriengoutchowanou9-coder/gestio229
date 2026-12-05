@@ -35,14 +35,15 @@ interface NewProductModalProps {
 export const UCD_UNITS = [
   'Carton', 'Sac', 'Bidon', 'Boîte', 'Caisse', 'Casier', 'Paquet', 'Palette', 'Fût',
   'Rouleau', 'Bobine', 'Pelote', 'Mètre', 'Centimètre',
-  'Sachet', 'Lot', 'Gramme', 'Tonne', 'Pièce'
+  'Sachet', 'Lot', 'Gramme', 'Tonne', 'Pièce', 'Tête', 'Plateau', 'Alvéole', 'Litre', 'Hectare'
 ]
 
 // Unités UV (Vente / Détail)
 export const UV_UNITS = [
   'Pièce', 'Kg', 'Litre', 'Mètre', 'Centimètre', 'm²',
   'Casier', 'Paquet', 'Palette',
-  'Pelote', 'Douzaine', 'Sachet', 'Gramme', 'Portion', 'Sac', 'Bouteille', 'Canette', 'Feuille'
+  'Pelote', 'Douzaine', 'Sachet', 'Gramme', 'Portion', 'Sac', 'Bouteille', 'Canette', 'Feuille',
+  'Tête', 'Plateau', 'Alvéole', 'Hectare', 'Bassin', 'Parcelle', 'Jour de travail'
 ]
 
 export const SECTOR_DEFAULT_UNITS: Record<string, { ucd: string; uv: string; coef: number; category: string; packaging: string; ucdList: string[]; uvList: string[] }> = {
@@ -124,9 +125,32 @@ export const SECTOR_DEFAULT_UNITS: Record<string, { ucd: string; uv: string; coe
     ucdList: ['Carton', 'Paquet', 'Sachet', 'Boîte', 'Lot', 'Pièce'],
     uvList: ['Pièce', 'Paquet', 'Mètre', 'Gramme'],
   },
+  agrobusiness: {
+    ucd: 'Sac',
+    uv: 'Kg',
+    coef: 50,
+    category: 'Provendes & Aliments',
+    packaging: 'Sac 50 kg',
+    ucdList: ['Sac', 'Tonne', 'Carton', 'Plateau', 'Alvéole', 'Bidon', 'Boîte', 'Caisse', 'Lot', 'Tête', 'Pièce'],
+    uvList: ['Kg', 'g', 'Tête', 'Plateau', 'Alvéole', 'Litre', 'Sac', 'Carton', 'Pièce'],
+  },
 }
 
 export const SECTOR_CATEGORIES: Record<string, string[]> = {
+  agrobusiness: [
+    'Provendes & Aliments',
+    'Semences & Plants',
+    'Engrais & Amendements',
+    'Produits Phytosanitaires',
+    'Produits Vétérinaires & Soins',
+    'Œufs & Plateaux',
+    'Volailles & Poulets Prêts',
+    'Poissons & Alevins',
+    'Porcs & Bétail',
+    'Récoltes & Cultures',
+    'Produits Transformés',
+    'Emballages & Conditionnements',
+  ],
   quincaillerie: [
     'Matériaux de Construction',
     'Outillage & Quincaillerie',

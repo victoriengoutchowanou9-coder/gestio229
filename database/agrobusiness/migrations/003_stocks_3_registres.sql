@@ -1,0 +1,5 @@
+-- ==============================================================================
+-- SOUS-LOGICIEL : AGRO-BUSINESS & ÉLEVAGE (`agrobusiness`)
+-- Migration 003 : Stock à 3 registres strictement séparés + Intrants + Inventaires.
+-- Voir le script complet exécutable dans : database/M091_agrobusiness_stocks_3_registres.sql
+-- ==============================================================================

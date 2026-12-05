@@ -1,0 +1,6 @@
+-- ==============================================================================
+-- SOUS-LOGICIEL : AGRO-BUSINESS & ÉLEVAGE (`agrobusiness`)
+-- Migration 004 : Modules détaillés Agriculture, Aviculture, Pisciculture,
+-- Porcs, Registre Sanitaire & Espèces extensibles.
+-- Voir le script complet exécutable dans : database/M092_agrobusiness_ateliers_metiers.sql
+-- ==============================================================================

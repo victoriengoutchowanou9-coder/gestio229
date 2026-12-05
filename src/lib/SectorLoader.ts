@@ -993,6 +993,38 @@ export const SectorLoader = {
       return { grouped, flat: flotteNav }
     }
 
+    // ── Menu spécifique Agro-Business & Élevage ──────────────────────────────
+    const isAgro = cleanSlug === 'agrobusiness' || cleanSlug === 'agro' || cleanSlug === 'agro-business'
+    if (isAgro) {
+      const agroNav: NavItem[] = [
+        { id: 'dashboard', label: 'Tableau de bord', icon: 'LayoutDashboard', href: `${prefix}/tableau-bord`, group: 'apercu' },
+        { id: 'agro_exploitations', label: 'Exploitations & Installations', icon: 'Sprout', href: `${prefix}/exploitations`, group: 'commercial' },
+        { id: 'agro_calendrier', label: 'Calendrier & Tâches', icon: 'Calendar', href: `${prefix}/calendrier-taches`, group: 'commercial' },
+        { id: 'agro_agriculture', label: 'Agriculture & Parcelles', icon: 'Sprout', href: `${prefix}/agriculture`, group: 'commercial' },
+        { id: 'agro_aviculture', label: 'Aviculture (Chair & Ponte)', icon: 'Layers', href: `${prefix}/aviculture`, group: 'commercial' },
+        { id: 'agro_pisciculture', label: 'Pisciculture & Bassins', icon: 'Fish', href: `${prefix}/pisciculture`, group: 'commercial' },
+        { id: 'agro_elevages', label: 'Porcs, Santé & Espèces', icon: 'ClipboardList', href: `${prefix}/elevages`, group: 'commercial' },
+        { id: 'agro_operations', label: 'Aliments, Transfo & RH', icon: 'Wrench', href: `${prefix}/operations`, group: 'gestion' },
+        { id: 'agro_liaisons', label: 'Ventes & Charges Agro', icon: 'Wallet', href: `${prefix}/liaisons-financieres`, group: 'finance' },
+        { id: 'agro_rentabilite', label: 'Rentabilité & Consolidation', icon: 'Scale', href: `${prefix}/rentabilite`, group: 'finance' },
+        { id: 'ventes', label: 'Ventes & Commercialisation', icon: 'ShoppingCart', href: `${prefix}/vente-pos`, group: 'commercial' },
+        { id: 'stock', label: 'Stocks & Intrants', icon: 'Package', href: `${prefix}/stocks`, group: 'gestion' },
+        { id: 'fournisseurs', label: 'Fournisseurs & Achats', icon: 'Truck', href: `${prefix}/fournisseurs`, group: 'gestion' },
+        { id: 'clients', label: 'Clients & Créances', icon: 'Users', href: `${prefix}/clients`, group: 'gestion' },
+        { id: 'rapports', label: 'Rapports & Rentabilité', icon: 'BarChart3', href: `${prefix}/reporting`, group: 'gestion' },
+        { id: 'caisse', label: 'Caisse', icon: 'Wallet', href: `${prefix}/caisse`, group: 'finance' },
+        { id: 'finances', label: 'Trésorerie & Banques', icon: 'Landmark', href: `${prefix}/tresorerie`, group: 'finance' },
+        { id: 'depenses', label: 'Dépenses & Charges', icon: 'Receipt', href: `${prefix}/depenses`, group: 'finance' },
+        { id: 'syscohada', label: 'Comptabilité SYSCOHADA', icon: 'BookOpen', href: `${prefix}/syscohada`, group: 'finance' },
+        { id: 'configuration', label: 'Configuration Agro', icon: 'Settings', href: `${prefix}/configuration`, group: 'admin' },
+        { id: 'utilisateurs', label: 'Équipe & Rôles', icon: 'Users', href: `${prefix}/utilisateurs`, group: 'admin' },
+        { id: 'audit', label: "Journal d'Audit", icon: 'Shield', href: `${prefix}/journal-audit`, group: 'admin' },
+        { id: 'abonnement', label: 'Mon Abonnement', icon: 'CreditCard', href: `${prefix}/abonnement`, group: 'admin' },
+      ]
+      const grouped = groupNavItems(agroNav)
+      return { grouped, flat: agroNav }
+    }
+
     // ── Logique par défaut pour tous les autres secteurs (Strictement Inchangée) ──
     const commonModuleIds = [
       'dashboard', 'ventes', 'stock', 'caisse', 'finances', 'clients',
@@ -1182,6 +1214,24 @@ export const SectorLoader = {
       agents_collecteurs: ['agents'],
       membres: ['membres_epargne'],
       membres_epargne: ['membres'],
+      agro_exploitations: ['exploitations', 'agro_ateliers', 'agro_installations'],
+      exploitations: ['agro_exploitations'],
+      agro_calendrier: ['calendrier_taches', 'agro_taches'],
+      calendrier_taches: ['agro_calendrier'],
+      agro_agriculture: ['agriculture', 'parcelles', 'cultures'],
+      agriculture: ['agro_agriculture'],
+      agro_aviculture: ['aviculture', 'poulets', 'pondeuses'],
+      aviculture: ['agro_aviculture'],
+      agro_pisciculture: ['pisciculture', 'bassins', 'poissons'],
+      pisciculture: ['agro_pisciculture'],
+      agro_elevages: ['elevages', 'porcs', 'sanitaire', 'especes'],
+      elevages: ['agro_elevages'],
+      agro_operations: ['operations', 'aliments', 'transformation', 'materiel', 'main_oeuvre'],
+      operations: ['agro_operations'],
+      agro_liaisons: ['liaisons_financieres', 'imputations', 'commercialisation_agro'],
+      liaisons_financieres: ['agro_liaisons'],
+      agro_rentabilite: ['rentabilite', 'consolidation_agro', 'pnl_agro'],
+      rentabilite: ['agro_rentabilite'],
     }
 
     const keysToCheck = [moduleId, ...(MODULE_ALIASES[moduleId] || [])]
@@ -1252,6 +1302,26 @@ export const SectorLoader = {
 
     if (moduleId === 'devis' || moduleId === 'prestations' || moduleId === 'sous_traitance') {
       return ['commercial_imprimerie', 'graphiste_pao', 'production_imprimerie', 'responsable_imprimerie', 'magasinier_imprimerie', 'caissiere_imprimerie', 'comptable_imprimerie', 'gerant', 'magasinier', 'gestionnaire', 'vendeur', 'commercial'].includes(user.role)
+    }
+
+    if (moduleId === 'agro_exploitations') {
+      return ['proprietaire_exploitation', 'responsable_exploitation', 'responsable_agricole', 'chef_atelier', 'veterinaire_technicien', 'magasinier_agro', 'gerant', 'gestionnaire'].includes(user.role)
+    }
+
+    if (moduleId === 'agro_calendrier') {
+      return ['proprietaire_exploitation', 'responsable_exploitation', 'responsable_agricole', 'chef_atelier', 'veterinaire_technicien', 'magasinier_agro', 'agent_ferme', 'gerant', 'gestionnaire'].includes(user.role)
+    }
+
+    if (['agro_agriculture', 'agro_aviculture', 'agro_pisciculture', 'agro_elevages', 'agro_operations'].includes(moduleId)) {
+      return ['proprietaire_exploitation', 'responsable_exploitation', 'responsable_agricole', 'chef_atelier', 'veterinaire_technicien', 'magasinier_agro', 'agent_ferme', 'gerant', 'gestionnaire'].includes(user.role)
+    }
+
+    if (moduleId === 'agro_liaisons') {
+      return ['proprietaire_exploitation', 'responsable_exploitation', 'responsable_agricole', 'commercial_agro', 'comptable_agro', 'caissier', 'gerant', 'gestionnaire'].includes(user.role)
+    }
+
+    if (moduleId === 'agro_rentabilite') {
+      return ['proprietaire_exploitation', 'responsable_exploitation', 'responsable_agricole', 'comptable_agro', 'gerant', 'gestionnaire'].includes(user.role)
     }
 
     return false
