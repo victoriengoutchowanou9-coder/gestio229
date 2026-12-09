@@ -71,7 +71,7 @@ export function canonicalSectorSlug(slug?: string | null): string {
   if (clean === 'microfinance-tontine' || clean === 'tontine' || clean === 'microfinance') return 'microfinance'
   if (clean === 'location' || clean === 'gestion-locative' || clean === 'gestion_locative' || clean === 'locatif' || clean === 'locative' || clean === 'immobilier') return 'immobilier'
   if (clean === 'agro-business' || clean === 'agro' || clean === 'agrobusiness') return 'agrobusiness'
-  if (clean === 'bar-restaurant-maquis' || clean === 'maquis' || clean === 'fast-food' || clean === 'restaurant') return 'restaurant'
+  if (clean === 'bar-restaurant-maquis' || clean === 'bar-restaurant' || clean === 'bar_restaurant' || clean === 'bar' || clean === 'maquis' || clean === 'fast-food' || clean === 'fastfood' || clean === 'restaurant') return 'restaurant'
   if (clean === 'brasserie' || clean === 'depot-boissons' || clean === 'depot_boissons' || clean === 'depot' || clean === 'boissons') return 'brasserie'
   if (clean === 'poissonnerie' || clean === 'poissons' || clean === 'chambre-froide') return 'poissonnerie'
   if (clean === 'cosmetique' || clean === 'cosmetiques') return 'cosmetiques'
@@ -83,6 +83,13 @@ export function canonicalSectorSlug(slug?: string | null): string {
 
 export const normalizeSectorSlug = canonicalSectorSlug
 export const canonicalSectorsSlug = canonicalSectorSlug
+
+/**
+ * Vérifie strictement si le secteur correspond au secteur Bar / Restaurant / Maquis.
+ */
+export function isRestaurantSector(slug?: string | null): boolean {
+  return canonicalSectorSlug(slug) === 'restaurant'
+}
 
 // Sécurité d'exécution globale pour éviter tout ReferenceError
 if (typeof window !== 'undefined') {
@@ -180,28 +187,6 @@ export function isItemInSector(item: any, targetSectorSlug?: string): boolean {
     }
   }
 
-  // 1d. Détection des entités et rôles dédiés bar / restaurant / maquis / personnel de salle
-  const rLower = String(item.role || item.job_title || '').toLowerCase()
-  const isRestaurantStaffOrEntity = (
-    rLower.includes('serveu') ||
-    rLower.includes('barman') ||
-    rLower.includes('cuisin') ||
-    rLower.includes('salle') ||
-    rLower.includes('resto') ||
-    rLower.includes('plonge') ||
-    rLower.includes('sommelier') ||
-    Boolean(item.serveur_nom) ||
-    Boolean(item.numero_table) ||
-    Boolean(item.table_numero) ||
-    Boolean(item.plat_nom) ||
-    (typeof item.matricule === 'string' && item.matricule.toUpperCase().startsWith('SRV')) ||
-    item.fonds_initial !== undefined ||
-    item.total_boissons_confiees_ttc !== undefined
-  )
-  if (isRestaurantStaffOrEntity) {
-    return activeCanon === 'restaurant'
-  }
-
   // 2. Tag explicite dans sector_meta JSONB
   if (item.sector_meta && typeof item.sector_meta === 'object') {
     const metaSlug = item.sector_meta.sector_slug || item.sector_meta.sector || item.sector_meta.secteur
@@ -232,6 +217,28 @@ export function isItemInSector(item: any, targetSectorSlug?: string): boolean {
     if (match && match[1]) {
       return canonicalSectorSlug(match[1]) === activeCanon
     }
+  }
+
+  // 2d. Détection des entités et rôles non tagués dédiés bar / restaurant / maquis / personnel de salle
+  const rLower = String(item.role || item.job_title || '').toLowerCase()
+  const isRestaurantStaffOrEntity = (
+    rLower.includes('serveu') ||
+    rLower.includes('barman') ||
+    rLower.includes('cuisin') ||
+    rLower.includes('salle') ||
+    rLower.includes('resto') ||
+    rLower.includes('plonge') ||
+    rLower.includes('sommelier') ||
+    Boolean(item.serveur_nom) ||
+    Boolean(item.numero_table) ||
+    Boolean(item.table_numero) ||
+    Boolean(item.plat_nom) ||
+    (typeof item.matricule === 'string' && item.matricule.toUpperCase().startsWith('SRV')) ||
+    item.fonds_initial !== undefined ||
+    item.total_boissons_confiees_ttc !== undefined
+  )
+  if (isRestaurantStaffOrEntity) {
+    return activeCanon === 'restaurant'
   }
 
   // 3. Cas sémantique d'isolation pour articles et fournisseurs historiques orphelins (sans marqueur explicite)

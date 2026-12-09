@@ -31,7 +31,7 @@ import { useUIStore } from '../../../store/uiStore'
 import { useTenant } from '../../../hooks/useTenant'
 import { useAppContext } from '../../../contexts/AppContext'
 import { getActiveCaisse, getCurrentCashSession, ActiveCaisseSession } from '../../../lib/supabaseTenant'
-import { getActiveSectorSlug, filterItemsForSector, withSectorMeta } from '../../../lib/sectorClient'
+import { getActiveSectorSlug, filterItemsForSector, withSectorMeta, isRestaurantSector } from '../../../lib/sectorClient'
 import { ModalPortal, TransfertStockModal } from '../../../components/modals'
 import { CreerAvoirModal } from '../../../components/factures/CreerAvoirModal'
 import { calculateTaxFromTTC, formatFCFA } from '../../../utils/tax'
@@ -210,7 +210,7 @@ export const POSPage: React.FC = () => {
   )
 
   const { secteurActif, caisseActive } = useAppContext()
-  const currentSectorSlug = (sectorSlug || secteurActif?.slug || getActiveSectorSlug() || '').toLowerCase().trim().replace(/^sec-/, '')
+  const currentSectorSlug = (sectorSlug || secteurActif?.slug || getActiveSectorSlug() || 'boutique').toLowerCase().trim().replace(/^sec-/, '')
 
   const {
     circuitMode,
@@ -226,7 +226,7 @@ export const POSPage: React.FC = () => {
   const [loadingMesBons, setLoadingMesBons] = useState<boolean>(false)
   const [loadedPendingBon, setLoadedPendingBon] = useState<PendingBon | null>(null)
   const isStation = currentSectorSlug === 'station-service' || currentSectorSlug === 'station' || currentSectorSlug === 'hydrocarbures'
-  const isRestaurant = currentSectorSlug === 'restaurant' || currentSectorSlug === 'bar-restaurant-maquis' || currentSectorSlug === 'bar' || currentSectorSlug === 'maquis' || currentSectorSlug === 'fastfood'
+  const isRestaurant = isRestaurantSector(currentSectorSlug)
   const [restaurantCircuit, setRestaurantCircuit] = useState<'BAR' | 'CUISINE'>('BAR')
   const [restaurantTable, setRestaurantTable] = useState('')
   const [restaurantTableId, setRestaurantTableId] = useState<string>('')
@@ -238,9 +238,34 @@ export const POSPage: React.FC = () => {
   const [restaurantSessionId, setRestaurantSessionId] = useState<string>('')
   const [restaurantServeursList, setRestaurantServeursList] = useState<any[]>([])
 
-  // Synchronisation automatique et bidirectionnelle de la table sélectionnée
+  // Réinitialisation stricte des états sectoriels lors d'un changement de secteur actif
   useEffect(() => {
-    if (!restaurantTablesList || restaurantTablesList.length === 0) return
+    setCart([])
+    setSelectedCustomerId('')
+    setIsDeferred(false)
+    setLoadedPendingBon(null)
+    setCurrentSale(null)
+    setShowInvoiceModal(false)
+    setPrintFormat(isRestaurant ? 'ticket80' : 'factureA4')
+    setRestaurantTable('')
+    setRestaurantTableId('')
+    setRestaurantServeur('')
+    setRestaurantServeurId('')
+    setRestaurantSessionId('')
+    setRestaurantCouverts(1)
+    setRestaurantSaleMode('TABLE')
+    if (!isRestaurant) {
+      setRestaurantTablesList([])
+      setRestaurantServeursList([])
+      setRecipeProducts([])
+      setPendingRestoOrder(null)
+      setShowPendingRestoModal(false)
+    }
+  }, [currentSectorSlug, isRestaurant])
+
+  // Synchronisation automatique et bidirectionnelle de la table sélectionnée (exclusivement Bar/Restaurant)
+  useEffect(() => {
+    if (!isRestaurant || !restaurantTablesList || restaurantTablesList.length === 0) return
     if (restaurantTable) {
       const cleanT = restaurantTable.trim().toLowerCase()
       const matched = restaurantTablesList.find(t =>
@@ -257,10 +282,10 @@ export const POSPage: React.FC = () => {
         setRestaurantTable(matched.numero_table)
       }
     }
-  }, [restaurantTable, restaurantTableId, restaurantTablesList])
-  // Synchronisation automatique et bidirectionnelle de la serveuse sélectionnée
+  }, [isRestaurant, restaurantTable, restaurantTableId, restaurantTablesList])
+  // Synchronisation automatique et bidirectionnelle de la serveuse sélectionnée (exclusivement Bar/Restaurant)
   useEffect(() => {
-    if (!restaurantServeursList || restaurantServeursList.length === 0) return
+    if (!isRestaurant || !restaurantServeursList || restaurantServeursList.length === 0) return
     if (restaurantServeur && restaurantServeur !== 'Client Comptoir Direct' && restaurantServeur !== 'Serveur de Salle') {
       const matched = restaurantServeursList.find(s =>
         (s.nom_complet && s.nom_complet.trim().toLowerCase() === restaurantServeur.trim().toLowerCase()) ||
@@ -277,7 +302,7 @@ export const POSPage: React.FC = () => {
         if (matched.active_session_id) setRestaurantSessionId(matched.active_session_id)
       }
     }
-  }, [restaurantServeur, restaurantServeurId, restaurantServeursList])
+  }, [isRestaurant, restaurantServeur, restaurantServeurId, restaurantServeursList])
 
   const [recipeProducts, setRecipeProducts] = useState<Product[]>([])
   const [pendingOrders, setPendingOrders] = useState<any[]>([])
@@ -666,7 +691,7 @@ export const POSPage: React.FC = () => {
                              (Number(statusRes.session?.fond_actuel_momo ?? statusRes.caisse?.fond_ouverture_momo ?? 0)),
             ouvert_par: statusRes.ouvertParNom || 'Caissier',
             ouvert_par_id: statusRes.session?.ouvert_par || null,
-            sector_slug: currentSectorSlug || 'bar_restaurant',
+            sector_slug: currentSectorSlug || getActiveSectorSlug() || 'boutique',
             company_id: companyId,
             is_previous_day: statusRes.isPreviousDay,
           }
@@ -1002,6 +1027,10 @@ export const POSPage: React.FC = () => {
       } catch (err: any) {
         console.warn('[POSPage] Erreur chargement recettes/serveurs:', err.message)
       }
+    } else {
+      setRestaurantTablesList([])
+      setRestaurantServeursList([])
+      setRecipeProducts([])
     }
 
     // 4. Charger les types d'emballages si secteur Brasserie (isolé)
@@ -1145,9 +1174,9 @@ export const POSPage: React.FC = () => {
             annulation_avoir: parsedNotes.annulation_avoir || null,
             lines,
             emballages_consignes: Array.isArray(parsedNotes.emballages_consignes) ? parsedNotes.emballages_consignes : undefined,
-            table_numero: s.sector_meta?.table_numero || parsedNotes.table_numero || s.table_numero || (s as any).table_numero || undefined,
-            couverts: Number(s.sector_meta?.couverts || parsedNotes.couverts || (s as any).couverts || 0) || undefined,
-            serveur_nom: s.sector_meta?.serveur_nom || parsedNotes.serveur_nom || s.server_name || (s as any).serveur_nom || undefined,
+            table_numero: isRestaurant ? (s.sector_meta?.table_numero || parsedNotes.table_numero || s.table_numero || (s as any).table_numero || undefined) : undefined,
+            couverts: isRestaurant ? (Number(s.sector_meta?.couverts || parsedNotes.couverts || (s as any).couverts || 0) || undefined) : undefined,
+            serveur_nom: isRestaurant ? (s.sector_meta?.serveur_nom || parsedNotes.serveur_nom || s.server_name || (s as any).serveur_nom || undefined) : undefined,
           }
         })
         setSalesHistory(mappedSales)
@@ -1192,7 +1221,7 @@ export const POSPage: React.FC = () => {
 
   const handleOpenProductDetail = (product: Product) => {
     // Si recette restaurant : vérifier simplement que le prix de vente est valide
-    if (product.is_recipe) {
+    if (isRestaurant && product.is_recipe) {
       if (Number(product.selling_price) <= 0) {
         toast.error('Prix non défini', `La recette "${product.name}" n'a pas de prix de vente valide.`)
         return
@@ -1239,7 +1268,7 @@ export const POSPage: React.FC = () => {
     }
 
     // Si produit recette : autoriser l'ajout (déstockage des ingrédients Cuisine à la validation de la vente)
-    if (selectedProductForDetail.is_recipe) {
+    if (isRestaurant && selectedProductForDetail.is_recipe) {
       if (Number(selectedProductForDetail.selling_price) <= 0) {
         toast.error('Prix invalide', 'Cette recette n\'a pas de prix de vente configuré.')
         return
@@ -1329,7 +1358,7 @@ export const POSPage: React.FC = () => {
       return
     }
     // Si produit recette : autoriser l'ajout (consommation cuisine lors de la validation effective)
-    if (item.product.is_recipe) {
+    if (isRestaurant && item.product.is_recipe) {
       if (Number(item.product.selling_price) <= 0) {
         toast.error('Prix non configuré', `La recette "${item.product.name}" n'a pas de prix de vente valide.`)
         return
@@ -1625,6 +1654,7 @@ export const POSPage: React.FC = () => {
 
   // Ventilation Bar vs Cuisine pour le panier restaurant (Règle Métier 2 Stocks Indépendants)
   const { subtotalBarTTC, subtotalCuisineTTC } = useMemo(() => {
+    if (!isRestaurant) return { subtotalBarTTC: 0, subtotalCuisineTTC: 0 }
     let bar = 0
     let cuisine = 0
     cart.forEach(item => {
@@ -1645,7 +1675,7 @@ export const POSPage: React.FC = () => {
       subtotalBarTTC: Math.max(0, Math.round(bar)),
       subtotalCuisineTTC: Math.max(0, Math.round(cuisine))
     }
-  }, [cart])
+  }, [cart, isRestaurant])
 
   // Gestion du minuteur d'inactivité du panier (3 minutes)
   useEffect(() => {
@@ -2112,7 +2142,7 @@ export const POSPage: React.FC = () => {
 
       const res = await creerEtTransmettreBon({
         company_id: activeCompId,
-        sector_slug: currentSectorSlug || 'bar_restaurant',
+        sector_slug: currentSectorSlug || getActiveSectorSlug() || 'boutique',
         seller_id: sellerId,
         seller_name: sellerName,
         customer_id: selectedCustomer?.id || null,
@@ -2238,30 +2268,46 @@ export const POSPage: React.FC = () => {
     const cartFiscalSummarySnapshot = { ...cartFiscalSummary }
     const isDeferredSnapshot = isDeferred
     const activeCaisseSnapshot = activeCaisse ? { ...activeCaisse } : null
-    const restaurantTableSnapshot = restaurantTable
-    const restaurantCouvertsSnapshot = restaurantCouverts
-    let restaurantServeurSnapshot = restaurantServeur || ''
-    if (!restaurantServeurSnapshot && restaurantServeursList.length > 0) {
-      restaurantServeurSnapshot = restaurantServeursList[0].nom_complet
-    }
-    if (!restaurantServeurSnapshot) restaurantServeurSnapshot = 'Serveur de Salle'
+    const effectiveSectorSlug = currentSectorSlug || getActiveSectorSlug() || 'boutique'
 
-    let restaurantServeurIdSnapshot = restaurantServeurId || null
-    let restaurantSessionIdSnapshot = restaurantSessionId || null
-    if (restaurantServeurSnapshot && restaurantServeursList.length > 0) {
-      const matched = restaurantServeursList.find(s => 
-        (restaurantServeurIdSnapshot && s.id === restaurantServeurIdSnapshot) ||
-        (s.nom_complet || '').trim().toLowerCase() === restaurantServeurSnapshot.trim().toLowerCase()
-      )
-      if (matched) {
-        if (!restaurantServeurIdSnapshot) restaurantServeurIdSnapshot = matched.id
-        if (!restaurantSessionIdSnapshot && matched.active_session_id) restaurantSessionIdSnapshot = matched.active_session_id
+    // Snapshots spécifiques Bar / Restaurant / Maquis (strictement isolés de tout autre secteur)
+    let restaurantTableSnapshot = ''
+    let restaurantCouvertsSnapshot: number | undefined = undefined
+    let restaurantServeurSnapshot = ''
+    let restaurantServeurIdSnapshot: string | null = null
+    let restaurantSessionIdSnapshot: string | null = null
+    const isBarCircuit = isRestaurant && restaurantCircuit === 'BAR'
+
+    if (isRestaurant) {
+      restaurantTableSnapshot = restaurantSaleMode === 'TABLE' ? restaurantTable : ''
+      restaurantCouvertsSnapshot = restaurantCouverts
+      restaurantServeurSnapshot = restaurantServeur || ''
+      if (restaurantSaleMode === 'TABLE') {
+        if (!restaurantServeurSnapshot && restaurantServeursList.length > 0) {
+          restaurantServeurSnapshot = restaurantServeursList[0].nom_complet
+        }
+        if (!restaurantServeurSnapshot) restaurantServeurSnapshot = 'Serveur de Salle'
+      } else {
+        if (!restaurantServeurSnapshot) restaurantServeurSnapshot = 'Client Comptoir Direct'
+      }
+
+      restaurantServeurIdSnapshot = restaurantServeurId || null
+      restaurantSessionIdSnapshot = restaurantSessionId || null
+      if (restaurantServeurSnapshot && restaurantServeurSnapshot !== 'Client Comptoir Direct' && restaurantServeurSnapshot !== 'Serveur de Salle' && restaurantServeursList.length > 0) {
+        const matched = restaurantServeursList.find(s =>
+          (restaurantServeurIdSnapshot && s.id === restaurantServeurIdSnapshot) ||
+          (s.nom_complet || '').trim().toLowerCase() === restaurantServeurSnapshot.trim().toLowerCase()
+        )
+        if (matched) {
+          if (!restaurantServeurIdSnapshot) restaurantServeurIdSnapshot = matched.id
+          if (!restaurantSessionIdSnapshot && matched.active_session_id) restaurantSessionIdSnapshot = matched.active_session_id
+        }
       }
     }
     const loadedPendingBonSnapshot = loadedPendingBon ? { ...loadedPendingBon } : null
 
     // Génération orderNum avant l'envoi réseau
-    const rawSector = (secteurActif?.slug || currentSectorSlug || 'GEN').replace(/^sec-/, '')
+    const rawSector = (secteurActif?.slug || effectiveSectorSlug || 'GEN').replace(/^sec-/, '')
     const secteurCode = rawSector.substring(0, 3).toUpperCase()
     let dateStr = ''
     try {
@@ -2272,7 +2318,7 @@ export const POSPage: React.FC = () => {
     const randStr = Math.random().toString(36).substring(2, 6).toUpperCase()
     const timeStr = Date.now().toString().slice(-4)
     const orderNum = `${secteurCode}-${dateStr}-${timeStr}-${randStr}`
-    const displayTable = restaurantTableSnapshot
+    const displayTable = isRestaurant && restaurantTableSnapshot
       ? (restaurantTableSnapshot.toLowerCase().startsWith('table') ? restaurantTableSnapshot : `Table ${restaurantTableSnapshot}`)
       : ''
     const custName = selectedCustomerSnapshot
@@ -2319,9 +2365,9 @@ export const POSPage: React.FC = () => {
       is_deferred: isDeferredSnapshot,
       status: isDeferredSnapshot ? 'A_LIVRER' : 'COMPLET',
       lines: cartSnapshot,
-      table_numero: displayTable || restaurantTableSnapshot || undefined,
-      couverts: restaurantCouvertsSnapshot,
-      serveur_nom: restaurantServeurSnapshot,
+      table_numero: isRestaurant ? (displayTable || restaurantTableSnapshot || undefined) : undefined,
+      couverts: isRestaurant ? restaurantCouvertsSnapshot : undefined,
+      serveur_nom: isRestaurant ? (restaurantServeurSnapshot || undefined) : undefined,
       emballages_consignes: (currentSectorSlug === 'brasserie' || currentSectorSlug === 'brasserie-depot-boissons')
         ? brasserieEmballageRowsSnapshot.map(e => ({ code: e.code, designation: e.designation, precedent: e.precedent, facture: e.facture, sortie: e.facture, rendus: e.rendus, retour: e.rendus, reste: e.reste, net_du: e.reste }))
         : undefined
@@ -2408,7 +2454,7 @@ export const POSPage: React.FC = () => {
                 .from('restaurant_sessions_serveurs')
                 .insert({
                   company_id: compId,
-                  sector_slug: currentSectorSlug || 'bar_restaurant',
+                  sector_slug: effectiveSectorSlug,
                   serveur_id: restaurantServeurIdSnapshot || null,
                   serveur_nom: restaurantServeurSnapshot.trim(),
                   date_session: todayBenin,
@@ -2432,19 +2478,56 @@ export const POSPage: React.FC = () => {
         }
 
         const todayDate = new Date().toISOString().split('T')[0]
-        const encodedMeta = `PAY:${primaryMethod}|CL:${custName.slice(0, 20)}|SEC:${currentSectorSlug}|ST:${isDeferredSnapshot ? 'A_LIVRER' : 'COMPLET'}`.slice(0, 100)
-        const notesPayload = {
-          sector_slug: currentSectorSlug || 'bar_restaurant', payments: paymentsList, customer_name: custName,
-          customer_ifu: selectedCustomerSnapshot?.ifu_number || null, is_deferred: isDeferredSnapshot,
-          table_numero: restaurantTableSnapshot || null,
-          couverts: restaurantCouvertsSnapshot || 1,
-          serveur_nom: restaurantServeurSnapshot || null,
-          serveur_id: restaurantServeurIdSnapshot || null,
-          session_id: restaurantSessionIdSnapshot || null,
-          total_exonere: cartFiscalSummarySnapshot.totalExonere, ancienne_dette_avant_facture: ancienneDetteEstim,
-          montant_credit_actuel: creditActuel, montant_restant_du_global: montantRestantDuGlobalEstim,
-          lines: cartSnapshot.map(c => ({ product: { id: c.product.id, code: c.product.code, name: c.product.name, unit: c.product.unit || c.product.uv || 'Pièce', cost_price: c.product.cost_price, selling_price: c.product.selling_price, is_vat_subject: c.product.is_vat_subject, vat_rate: c.product.vat_rate, is_aib_subject: c.product.is_aib_subject, aib_rate: c.product.aib_rate, coef: c.product.coef, circuit: resolveProductCircuit(c.product) }, circuit: resolveProductCircuit(c.product), qty: c.qty, unitPrice: c.unitPrice, discount: c.discount })),
-          emballages_consignes: (currentSectorSlug === 'brasserie' || currentSectorSlug === 'brasserie-depot-boissons') ? brasserieEmballageRowsSnapshot.map(e => ({ code: e.code, designation: e.designation, precedent: e.precedent, facture: e.facture, sortie: e.facture, rendus: e.rendus, retour: e.rendus, reste: e.reste, net_du: e.reste })) : undefined
+        const encodedMeta = `PAY:${primaryMethod}|CL:${custName.slice(0, 20)}|SEC:${effectiveSectorSlug}|ST:${isDeferredSnapshot ? 'A_LIVRER' : 'COMPLET'}`.slice(0, 100)
+        const notesPayload: Record<string, any> = {
+          sector_slug: effectiveSectorSlug,
+          payments: paymentsList,
+          customer_name: custName,
+          customer_ifu: selectedCustomerSnapshot?.ifu_number || null,
+          is_deferred: isDeferredSnapshot,
+          ...(isRestaurant ? {
+            table_numero: restaurantTableSnapshot || null,
+            couverts: restaurantCouvertsSnapshot || 1,
+            serveur_nom: restaurantServeurSnapshot || null,
+            serveur_id: restaurantServeurIdSnapshot || null,
+            session_id: restaurantSessionIdSnapshot || null,
+          } : {}),
+          total_exonere: cartFiscalSummarySnapshot.totalExonere,
+          ancienne_dette_avant_facture: ancienneDetteEstim,
+          montant_credit_actuel: creditActuel,
+          montant_restant_du_global: montantRestantDuGlobalEstim,
+          lines: cartSnapshot.map(c => ({
+            product: {
+              id: c.product.id,
+              code: c.product.code,
+              name: c.product.name,
+              unit: c.product.unit || c.product.uv || 'Pièce',
+              cost_price: c.product.cost_price,
+              selling_price: c.product.selling_price,
+              is_vat_subject: c.product.is_vat_subject,
+              vat_rate: c.product.vat_rate,
+              is_aib_subject: c.product.is_aib_subject,
+              aib_rate: c.product.aib_rate,
+              coef: c.product.coef,
+              ...(isRestaurant ? { circuit: resolveProductCircuit(c.product) } : {})
+            },
+            ...(isRestaurant ? { circuit: resolveProductCircuit(c.product) } : {}),
+            qty: c.qty,
+            unitPrice: c.unitPrice,
+            discount: c.discount
+          })),
+          emballages_consignes: (effectiveSectorSlug === 'brasserie' || effectiveSectorSlug === 'brasserie-depot-boissons') ? brasserieEmballageRowsSnapshot.map(e => ({ code: e.code, designation: e.designation, precedent: e.precedent, facture: e.facture, sortie: e.facture, rendus: e.rendus, retour: e.rendus, reste: e.reste, net_du: e.reste })) : undefined
+        }
+
+        const saleSectorMeta: Record<string, any> = {
+          sector_slug: effectiveSectorSlug
+        }
+        if (isRestaurant) {
+          saleSectorMeta.serveur_nom = restaurantServeurSnapshot || null
+          saleSectorMeta.serveur_id = restaurantServeurIdSnapshot || null
+          saleSectorMeta.session_id = restaurantSessionIdSnapshot || null
+          saleSectorMeta.table_numero = restaurantTableSnapshot || null
+          saleSectorMeta.circuit = isBarCircuit ? 'BAR' : 'RESTAURANT'
         }
 
         // Payload épuré avec seulement les champs nécessaires
@@ -2464,14 +2547,8 @@ export const POSPage: React.FC = () => {
           payment_method: primaryMethod,
           customer_name: custName,
           status: isDeferredSnapshot ? 'pending_delivery' : 'COMPLET',
-          sector_slug: currentSectorSlug || 'bar_restaurant',
-          sector_meta: {
-            serveur_nom: restaurantServeurSnapshot || null,
-            serveur_id: restaurantServeurIdSnapshot || null,
-            session_id: restaurantSessionIdSnapshot || null,
-            table_numero: restaurantTableSnapshot || null,
-            circuit: isBarCircuit ? 'BAR' : 'RESTAURANT'
-          },
+          sector_slug: effectiveSectorSlug,
+          sector_meta: saleSectorMeta,
           e_mecef_uid: encodedMeta,
           created_by: user?.id || null,
           notes: JSON.stringify(notesPayload)
@@ -2523,13 +2600,15 @@ export const POSPage: React.FC = () => {
             total_ht: lineHt,
             total_ttc: lineTotal,
             company_id: company?.id ?? companyId ?? '',
-            sector_slug: currentSectorSlug || 'bar_restaurant',
-            sector_meta: { circuit: resolveProductCircuit(line.product) }
+            sector_slug: effectiveSectorSlug,
+            sector_meta: isRestaurant
+              ? { sector_slug: effectiveSectorSlug, circuit: resolveProductCircuit(line.product) }
+              : { sector_slug: effectiveSectorSlug }
           }
         })
 
         // Mouvements de stock en un seul lot (uniquement pour les articles physiques, pas les fiches recettes déstockées en matières premières)
-        const physicalCartItems = cartSnapshot.filter(line => !line.product.is_recipe)
+        const physicalCartItems = isRestaurant ? cartSnapshot.filter(line => !line.product.is_recipe) : cartSnapshot
         const stockMovementsPayload = physicalCartItems.map(line => {
           const currentStockVente = Number(line.product.stock_vente ?? line.product.sector_meta?.stock_vente ?? 0)
           const newStockVente = Math.max(0, Math.round((currentStockVente - line.qty) * 1000) / 1000)
@@ -2540,7 +2619,7 @@ export const POSPage: React.FC = () => {
           const lineUvCostHT = lineIsTaxed ? Math.round((lineUvCostTTC / (1 + lineVatRate / 100)) * 100) / 100 : Math.round(lineUvCostTTC * 100) / 100
           return {
             company_id: company?.id ?? companyId ?? '',
-            sector_slug: currentSectorSlug || 'bar_restaurant',
+            sector_slug: effectiveSectorSlug,
             product_id: line.product.id,
             movement_type: 'VENTE_POS',
             reference_type: 'sales_order',
@@ -2599,7 +2678,7 @@ export const POSPage: React.FC = () => {
           caisseOps.push(
             enregistrerMouvementCaisse({
               company_id: compId,
-              sector_slug: currentSectorSlug || 'bar_restaurant',
+              sector_slug: effectiveSectorSlug,
               caisse_id: caisseId,
               caisse_session_id: activeCaisseSnapshot?.id,
               type: 'vente',
@@ -2709,12 +2788,11 @@ export const POSPage: React.FC = () => {
             const compId = company?.id ?? companyId ?? ''
             const numTable = restaurantTableSnapshot || 'COMPTOIR'
             const srvNom = restaurantServeurSnapshot || 'Serveur'
-            const isBarCircuit = restaurantCircuit === 'BAR'
 
             // Enregistrer TOUTES les commandes Restaurant/Bar dans restaurant_commandes (Traçabilité intégrale)
             const { data: restCmd } = await supabase.from('restaurant_commandes').insert({
               company_id: compId,
-              sector_slug: currentSectorSlug || 'bar_restaurant',
+              sector_slug: effectiveSectorSlug,
               numero_commande: orderNum,
               table_id: restaurantTableId || null,
               table_numero: displayTable || numTable,
@@ -2742,7 +2820,7 @@ export const POSPage: React.FC = () => {
               const itemCircuit = resolveProductCircuit(line.product)
               return {
                 company_id: compId,
-                sector_slug: currentSectorSlug || 'bar_restaurant',
+                sector_slug: effectiveSectorSlug,
                 commande_id: restCmdId,
                 commande_numero: orderNum,
                 table_numero: displayTable || numTable,
@@ -2771,7 +2849,7 @@ export const POSPage: React.FC = () => {
                   order_number: orderNum,
                   plat_nom: line.product.name,
                   portion_qty: line.qty,
-                  sector_slug: currentSectorSlug || 'bar_restaurant'
+                  sector_slug: effectiveSectorSlug
                 })
               }
             }
@@ -2785,7 +2863,7 @@ export const POSPage: React.FC = () => {
 
             await supabase.from('restaurant_creances_serveuses').insert({
               company_id: compId,
-              sector_slug: currentSectorSlug || 'bar_restaurant',
+              sector_slug: effectiveSectorSlug,
               order_id: savedDbSale.id,
               order_number: orderNum,
               serveur_nom: srvNom,
@@ -2928,7 +3006,7 @@ export const POSPage: React.FC = () => {
                 paid_amount: loadedPendingBonSnapshot.total_amount,
                 payment_status: creditAmount >= totalNetTTCSnapshot ? 'credit' : 'paye',
                 payment_method: primaryMethod,
-                cash_session_id: (await resolveValidCashSession(company?.id ?? companyId ?? '', currentSectorSlug, activeCaisseSnapshot?.id || null, activeCaisseSnapshot?.caisse_id || null, user?.id || null)).cashSessionId,
+                cash_session_id: (await resolveValidCashSession(company?.id ?? companyId ?? '', effectiveSectorSlug, activeCaisseSnapshot?.id || null, activeCaisseSnapshot?.caisse_id || null, user?.id || null)).cashSessionId,
                 notes: JSON.stringify({
                   ...(typeof loadedPendingBonSnapshot === 'object' ? loadedPendingBonSnapshot : {}),
                   status_commercial: 'ENCAISSE',
@@ -2959,7 +3037,7 @@ export const POSPage: React.FC = () => {
           bonCloseOp,
           comptabiliserVenteAuto({
             companyId: company?.id ?? companyId ?? '',
-            sectorSlug: currentSectorSlug,
+            sectorSlug: effectiveSectorSlug,
             saleId: savedDbSale.id,
             orderNumber: orderNum,
             orderDate: todayDate,
@@ -3072,10 +3150,11 @@ export const POSPage: React.FC = () => {
           order_number: sale.order_number,
           date: sale.date,
           status: sale.status,
+          sector_slug: currentSectorSlug,
           caisseNom: 'Caisse Principale POS',
-          table_numero: sale.table_numero,
-          serveur_nom: sale.serveur_nom,
-          couverts: sale.couverts,
+          table_numero: isRestaurant ? sale.table_numero : undefined,
+          serveur_nom: isRestaurant ? sale.serveur_nom : undefined,
+          couverts: isRestaurant ? sale.couverts : undefined,
           is_deferred: sale.is_deferred,
         },
         customer: {
@@ -3413,8 +3492,8 @@ export const POSPage: React.FC = () => {
             />
           )}
 
-          {/* Bannière Commande en attente (4 min) active */}
-          {pendingRestoOrder && !showPendingRestoModal && (
+          {/* Bannière Commande en attente (4 min) active (exclusivement Bar/Restaurant) */}
+          {isRestaurant && pendingRestoOrder && !showPendingRestoModal && (
             <div className="bg-gradient-to-r from-amber-500 to-amber-600 text-white px-4 py-2.5 rounded-2xl shadow-md flex items-center justify-between mb-3 border border-amber-400/40 animate-pulse">
               <div className="flex items-center gap-2.5 text-xs font-bold">
                 <Clock className="w-4 h-4 text-amber-100" />
@@ -4611,7 +4690,13 @@ export const POSPage: React.FC = () => {
                             <Download className="w-3.5 h-3.5" />
                           </button>
                           <button
-                            onClick={() => { setCurrentSale(s); setShowInvoiceModal(true); }}
+                            onClick={() => {
+                              setCurrentSale(s);
+                              if (!isRestaurant && (printFormat === 'ticket80_double' || printFormat === 'bon_cuisine')) {
+                                setPrintFormat('factureA4');
+                              }
+                              setShowInvoiceModal(true);
+                            }}
                             className="p-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs"
                             title="Aperçu & Imprimer"
                           >
@@ -4833,7 +4918,7 @@ export const POSPage: React.FC = () => {
 
 
       {/* ── MODALE WORKFLOW 4 MINUTES RESTAURANT & CONFIRMATION (POINT 6 & 8) ── */}
-      <ModalPortal isOpen={showPendingRestoModal && !!pendingRestoOrder} onClose={() => setShowPendingRestoModal(false)} id="modal-resto-pending">
+      <ModalPortal isOpen={isRestaurant && showPendingRestoModal && !!pendingRestoOrder} onClose={() => setShowPendingRestoModal(false)} id="modal-resto-pending">
         <div className="bg-white rounded-3xl shadow-2xl p-6 max-w-xl w-full border border-slate-200 max-h-[92vh] overflow-y-auto space-y-5 animate-fadeIn">
           {/* En-tête avec compte à rebours */}
           <div className="flex items-center justify-between pb-3 border-b border-slate-100">
@@ -5060,7 +5145,7 @@ export const POSPage: React.FC = () => {
 
           {printFormat === 'brasserie' && factureBrasserieData ? (
             <FactureBrasserieTemplate data={factureBrasserieData} onClose={() => setShowInvoiceModal(false)} />
-          ) : printFormat === 'factureA4' ? (
+          ) : (printFormat === 'factureA4' || (!isRestaurant && printFormat !== 'ticket80')) ? (
             /* ── FACTURE COMMERCIALE A4 STANDARD (CONFORME RÈGLES 24 & 25) ── */
             <div id="invoice-a4-standard" className="p-6 bg-white border border-slate-200 rounded-2xl space-y-5 text-xs font-sans text-slate-800">
               {/* Entête Entreprise & Numéro */}
@@ -5098,11 +5183,15 @@ export const POSPage: React.FC = () => {
               {/* Bloc Client */}
               <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 flex justify-between">
                 <div>
-                  <span className="text-[10px] uppercase font-bold text-slate-400">Facturé à / CLIENT :</span>
+                  <span className="text-[10px] uppercase font-bold text-slate-400">
+                    {isRestaurant ? 'Facturé à / CLIENT :' : 'Facturé à :'}
+                  </span>
                   <p className="text-sm font-bold text-slate-900">
-                    {currentSale?.table_numero ? (currentSale.table_numero.toLowerCase().startsWith('table') ? currentSale.table_numero : `Table ${currentSale.table_numero}`) : (currentSale?.customer_name || 'Client Comptoir')}
+                    {isRestaurant && currentSale?.table_numero
+                      ? (currentSale.table_numero.toLowerCase().startsWith('table') ? currentSale.table_numero : `Table ${currentSale.table_numero}`)
+                      : (currentSale?.customer_name || 'Client Comptoir')}
                   </p>
-                  {currentSale?.serveur_nom && (
+                  {isRestaurant && currentSale?.serveur_nom && (
                     <p className="text-xs font-bold text-rose-700 mt-0.5">
                       SERVEUR RESPONSABLE : {currentSale.serveur_nom}
                     </p>
@@ -5274,7 +5363,7 @@ export const POSPage: React.FC = () => {
                 )}
               </div>
             </div>
-          ) : (printFormat === 'ticket80' || printFormat === 'ticket80_double') ? (
+          ) : (printFormat === 'ticket80' || (isRestaurant && printFormat === 'ticket80_double')) ? (
             /* ── TICKET DE CAISSE 80MM STANDARD (SANS FAUX NUMÉROS FISCAUX) ── */
             <div id="invoice-ticket-standard" data-printable="true" className="mx-auto max-w-[80mm] p-4 bg-slate-50 border border-dashed border-slate-300 rounded-xl font-mono text-xs space-y-3">
               <div className="text-center space-y-1">
@@ -5295,9 +5384,11 @@ export const POSPage: React.FC = () => {
               <div className="border-t border-b border-dashed border-slate-300 py-1.5 space-y-0.5 text-[11px]">
                 <p className="font-bold">{modalDocTitle} : {currentSale?.order_number}</p>
                 <p className="font-bold text-slate-900">
-                  CLIENT : {currentSale?.table_numero ? (currentSale.table_numero.toLowerCase().startsWith('table') ? currentSale.table_numero : `Table ${currentSale.table_numero}`) : (currentSale?.customer_name || 'Client Comptoir')}
+                  {isRestaurant ? 'CLIENT :' : 'Client :'} {isRestaurant && currentSale?.table_numero
+                    ? (currentSale.table_numero.toLowerCase().startsWith('table') ? currentSale.table_numero : `Table ${currentSale.table_numero}`)
+                    : (currentSale?.customer_name || 'Client Comptoir')}
                 </p>
-                {currentSale?.serveur_nom && (
+                {isRestaurant && currentSale?.serveur_nom && (
                   <p className="font-black text-rose-700">
                     SERVEUR RESPONSABLE : {currentSale.serveur_nom}
                     <span className="text-[10px] block font-normal text-slate-500">Serveuse responsable : {currentSale.serveur_nom}</span>
@@ -5396,8 +5487,8 @@ export const POSPage: React.FC = () => {
                 )}
               </div>
 
-              {/* 2ÈME EXEMPLAIRE : PRODUCTION CUISINE & BAR (SI FORMAT DOUBLE CHOISI) */}
-              {printFormat === 'ticket80_double' && (
+              {/* 2ÈME EXEMPLAIRE : PRODUCTION CUISINE & BAR (EXCLUSIVEMENT BAR/RESTAURANT) */}
+              {isRestaurant && printFormat === 'ticket80_double' && (
                 <div className="pt-6 border-t-2 border-dashed border-slate-800 my-4 space-y-2">
                   <div className="text-center space-y-1">
                     <span className="bg-slate-900 text-white text-[9px] font-black px-2.5 py-1 rounded-full uppercase tracking-wider">
@@ -5444,8 +5535,8 @@ export const POSPage: React.FC = () => {
                 </div>
               )}
             </div>
-          ) : (
-            /* ── BON DE PRÉPARATION CUISINE & BAR (SANS PRIX) ── */
+          ) : isRestaurant ? (
+            /* ── BON DE PRÉPARATION CUISINE & BAR (EXCLUSIVEMENT BAR/RESTAURANT) ── */
             <div id="bon-preparation-cuisine" className="p-6 bg-white border-2 border-dashed border-rose-300 rounded-2xl max-w-sm mx-auto font-mono text-xs space-y-4 shadow-sm text-slate-900">
               <div className="text-center border-b-2 border-slate-900 pb-3">
                 <span className="bg-rose-600 text-white font-black text-xs px-3 py-1 rounded-full uppercase tracking-wider">
@@ -5509,7 +5600,7 @@ export const POSPage: React.FC = () => {
                 <p>À remettre impérativement au chef de cuisine ou barman</p>
               </div>
             </div>
-          )}
+          ) : null}
         </div>
       </ModalPortal>
 

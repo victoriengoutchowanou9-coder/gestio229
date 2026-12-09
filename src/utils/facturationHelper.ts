@@ -23,6 +23,7 @@ import jsPDF from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import { formatFCFA } from './tax'
 import { formatBeninDateTime } from './datePortoNovo'
+import { isRestaurantSector } from '../lib/sectorClient'
 
 export interface FacturationCompanyInfo {
   id?: string
@@ -85,6 +86,7 @@ export interface FacturationDocumentData {
     status?: string
     cashierName?: string
     caisseNom?: string
+    sector_slug?: string
     table_numero?: string
     serveur_nom?: string
     couverts?: number
@@ -374,14 +376,18 @@ export function generateFactureA4Pdf(data: FacturationDocumentData): jsPDF {
   doc.setTextColor(15, 23, 42)
   doc.text(`N° : ${data.sale.order_number}`, rightColX, headerStartY + 13)
 
+  const isRestoDoc = data.sale.sector_slug ? isRestaurantSector(data.sale.sector_slug) : false
+  const hasRestoTable = isRestoDoc && Boolean(data.sale.table_numero)
+  const hasRestoServeur = isRestoDoc && Boolean(data.sale.serveur_nom)
+
   doc.setFont('helvetica', 'normal')
   doc.setFontSize(8)
   doc.setTextColor(100, 116, 139)
   const dateStr = formatBeninDateTime(data.sale.date)
   doc.text(`Date : ${dateStr}`, rightColX, headerStartY + 17.5)
   doc.text(`Caisse : ${data.sale.caisseNom || 'Caisse Principale POS'}`, rightColX, headerStartY + 22)
-  if (data.sale.table_numero) {
-    doc.text(`Table : ${data.sale.table_numero}${data.sale.serveur_nom ? ` (${data.sale.serveur_nom})` : ''}`, rightColX, headerStartY + 26.5)
+  if (hasRestoTable && data.sale.table_numero) {
+    doc.text(`Table : ${data.sale.table_numero}${hasRestoServeur && data.sale.serveur_nom ? ` (${data.sale.serveur_nom})` : ''}`, rightColX, headerStartY + 26.5)
   }
 
   y = headerStartY + 30
@@ -391,21 +397,21 @@ export function generateFactureA4Pdf(data: FacturationDocumentData): jsPDF {
 
   // 3. Bloc Client
   doc.setFillColor(248, 250, 252)
-  doc.roundedRect(margin, y, pageWidth - 2 * margin, 18, 2, 2, 'F')
+  doc.roundedRect(margin, y, pageWidth - 2 * margin, hasRestoServeur ? 18 : 15, 2, 2, 'F')
   doc.setFont('helvetica', 'bold')
   doc.setFontSize(8)
   doc.setTextColor(100, 116, 139)
-  doc.text('FACTURÉ À / CLIENT :', margin + 4, y + 5)
+  doc.text(isRestoDoc ? 'FACTURÉ À / CLIENT :' : 'FACTURÉ À :', margin + 4, y + 5)
 
   doc.setFont('helvetica', 'bold')
   doc.setFontSize(10)
   doc.setTextColor(15, 23, 42)
-  const clientNameA4 = data.sale.table_numero
+  const clientNameA4 = hasRestoTable && data.sale.table_numero
     ? (data.sale.table_numero.toLowerCase().startsWith('table') ? data.sale.table_numero : `Table ${data.sale.table_numero}`)
     : (data.customer.name || 'Client Comptoir')
   doc.text(clientNameA4, margin + 4, y + 11)
 
-  if (data.sale.serveur_nom) {
+  if (hasRestoServeur && data.sale.serveur_nom) {
     doc.setFontSize(8)
     doc.setFont('helvetica', 'bold')
     doc.setTextColor(190, 24, 93)
@@ -418,7 +424,7 @@ export function generateFactureA4Pdf(data: FacturationDocumentData): jsPDF {
     doc.setTextColor(100, 116, 139)
     doc.text(`N° IFU : ${data.customer.ifu}`, rightColX, y + 11)
   }
-  y += 21
+  y += hasRestoServeur ? 21 : 18
 
   // 4. Tableau des Lignes avec colonne Régime fiscal
   const tableBody = data.summary.lines.map((line) => [
@@ -651,11 +657,14 @@ export function generateTicket80Pdf(data: FacturationDocumentData): jsPDF {
   y += 3.5
   doc.text(`Date : ${formatBeninDateTime(data.sale.date)}`, 4, y)
   y += 3.5
-  const clientDisplay80 = data.sale.table_numero
+  const isRestoDoc = data.sale.sector_slug ? isRestaurantSector(data.sale.sector_slug) : false
+  const hasRestoTable = isRestoDoc && Boolean(data.sale.table_numero)
+  const hasRestoServeur = isRestoDoc && Boolean(data.sale.serveur_nom)
+  const clientDisplay80 = hasRestoTable && data.sale.table_numero
     ? (data.sale.table_numero.toLowerCase().startsWith('table') ? data.sale.table_numero : `Table ${data.sale.table_numero}`)
     : (data.customer.name || 'Client Comptoir')
-  doc.text(`CLIENT : ${clientDisplay80}`, 4, y)
-  if (data.sale.serveur_nom) {
+  doc.text(isRestoDoc ? `CLIENT : ${clientDisplay80}` : `Client : ${clientDisplay80}`, 4, y)
+  if (hasRestoServeur && data.sale.serveur_nom) {
     y += 3.5
     doc.text(`SERVEUR RESPONSABLE : ${data.sale.serveur_nom}`, 4, y)
   }
