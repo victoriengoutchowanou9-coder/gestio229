@@ -173,7 +173,7 @@ export const DashboardPage: React.FC = () => {
             const pDate = extractCotonouDate(d.payment_date, d.created_at)
             if (pDate !== todayStr) return false
             const dSector = (d.sector_code || '').toLowerCase().trim().replace(/^sec-/, '')
-            return !cleanSlug || !dSector || dSector === cleanSlug || dSector === 'boutique'
+            return !cleanSlug || (dSector ? dSector === cleanSlug : cleanSlug === 'boutique')
           })
           setRepaymentsToday(filteredReps)
         } else {
@@ -246,8 +246,34 @@ export const DashboardPage: React.FC = () => {
   }, [avoirsDuMois])
 
   // 1. CA du jour (Total des ventes enregistrées aujourd'hui)
+  const isCashMethodDash = (method?: string | null) => {
+    const m = String(method || '').toLowerCase().trim()
+    return m === 'cash' || m === 'espece' || m === 'especes' || m === 'espèces'
+  }
+
+  const isMomoMethodDash = (method?: string | null) => {
+    const m = String(method || '').toLowerCase().trim()
+    return (
+      m.includes('momo') ||
+      m.includes('mtn') ||
+      m.includes('moov') ||
+      m.includes('wave') ||
+      m.includes('flooz') ||
+      m.includes('mobile') ||
+      m.includes('orange') ||
+      m.includes('celtiis')
+    )
+  }
+
   const caDuJourBrut = useMemo(() => {
-    return salesToday.reduce((sum, s) => sum + (Number(s.total_amount) || 0), 0)
+    return salesToday
+      .filter((s) => {
+        const stUpper = String(s.status || '').toUpperCase()
+        const isCancelledOrAvoir = s.payment_status === 'avoir' || ['AVOIR', 'CANCELLED', 'ANNULE', 'ANNULÉE'].includes(stUpper)
+        const isUnpaidPending = ['pending_cashier', 'pending_delivery'].includes(String(s.status || '').toLowerCase()) && Number(s.paid_amount || 0) <= 0
+        return !isCancelledOrAvoir && !isUnpaidPending
+      })
+      .reduce((sum, s) => sum + (Number(s.total_amount) || 0), 0)
   }, [salesToday])
 
   const caDuJourNet = useMemo(() => {
@@ -263,6 +289,11 @@ export const DashboardPage: React.FC = () => {
     let credit = 0
 
     salesToday.forEach((s) => {
+      const stUpper = String(s.status || '').toUpperCase()
+      const isCancelledOrAvoir = s.payment_status === 'avoir' || ['AVOIR', 'CANCELLED', 'ANNULE', 'ANNULÉE'].includes(stUpper)
+      const isUnpaidPending = ['pending_cashier', 'pending_delivery'].includes(String(s.status || '').toLowerCase()) && Number(s.paid_amount || 0) <= 0
+      if (isCancelledOrAvoir || isUnpaidPending) return
+
       let pList: any[] = []
       if (s.notes) {
         try {
@@ -273,27 +304,45 @@ export const DashboardPage: React.FC = () => {
         } catch (_) {}
       }
 
+      if (pList.length === 0 && s.e_mecef_uid) {
+        try {
+          if (typeof s.e_mecef_uid === 'string' && s.e_mecef_uid.startsWith('{')) {
+            const uMeta = JSON.parse(s.e_mecef_uid)
+            if (Array.isArray(uMeta.payments)) pList = uMeta.payments
+            else if (uMeta.pm) {
+              const pAmt = (s.payment_status === 'credit' || s.payment_status === 'en_attente')
+                ? Number(s.paid_amount || 0)
+                : (Number(s.paid_amount ?? s.total_amount) || 0)
+              pList = [{ method: uMeta.pm, amount: pAmt }]
+            }
+          }
+        } catch (_) {}
+      }
+
       if (pList.length > 0) {
         pList.forEach((p) => {
           const m = String(p.method || '').toLowerCase()
           const amt = Number(p.amount) || 0
-          if (m === 'cash' || m === 'especes') {
+          if (isCashMethodDash(m)) {
             cash += amt
-          } else if (m.includes('momo') || m === 'wave' || m === 'flooz' || m.includes('moov')) {
+          } else if (isMomoMethodDash(m)) {
             momo += amt
           } else if (m === 'credit' || m === 'dette') {
             credit += amt
           }
         })
       } else {
-        const pm = String(s.payment_method || '').toLowerCase()
+        const pm = String(s.payment_method || s.payment_status || '').toLowerCase()
         const tot = Number(s.total_amount) || 0
-        if (pm === 'cash' || pm === 'especes') {
-          cash += tot
-        } else if (pm.includes('momo') || pm === 'wave' || pm === 'flooz' || pm.includes('moov')) {
-          momo += tot
+        const paidTot = (s.payment_status === 'credit' || s.payment_status === 'en_attente')
+          ? Number(s.paid_amount || 0)
+          : (Number(s.paid_amount ?? s.total_amount) || 0)
+        if (isCashMethodDash(pm)) {
+          cash += paidTot
+        } else if (isMomoMethodDash(pm)) {
+          momo += paidTot
         } else if (pm === 'credit' || pm === 'dette') {
-          credit += tot
+          credit += Math.max(0, tot - paidTot)
         }
       }
     })
@@ -302,9 +351,9 @@ export const DashboardPage: React.FC = () => {
     repaymentsToday.forEach((r) => {
       const m = String(r.payment_method || '').toLowerCase()
       const amt = Number(r.amount) || 0
-      if (m === 'cash' || m === 'espèces' || m === 'especes') {
+      if (isCashMethodDash(m)) {
         cash += amt
-      } else if (m.includes('momo') || m.includes('wave') || m.includes('moov') || m.includes('flooz')) {
+      } else if (isMomoMethodDash(m)) {
         momo += amt
       }
     })

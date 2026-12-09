@@ -60,8 +60,28 @@ import {
 import { generateFactureBonPdf } from '../../../utils/imprimerieDevisPdf'
 import { imprimerTicketThermique, TicketData } from '../../../utils/thermalPrinter'
 import { isCompanyEmecefActive, getDocumentFooterMessage } from '../../../utils/facturationHelper'
+import { getCotonouDates, extractCotonouDate } from '../../../services/hubFinancialService'
 
 const fmt = (n: number) => formatFCFA(n)
+
+const isCashPaymentMethod = (method?: string | null): boolean => {
+  const m = String(method || '').toLowerCase().trim()
+  return m === 'cash' || m === 'espece' || m === 'especes' || m === 'espèces'
+}
+
+const isMomoPaymentMethod = (method?: string | null): boolean => {
+  const m = String(method || '').toLowerCase().trim()
+  return (
+    m.includes('momo') ||
+    m.includes('mtn') ||
+    m.includes('moov') ||
+    m.includes('flooz') ||
+    m.includes('wave') ||
+    m.includes('mobile') ||
+    m.includes('orange') ||
+    m.includes('celtiis')
+  )
+}
 
 const formatDate = (d?: string | null) => {
   if (!d) return '--/--/----'
@@ -280,13 +300,46 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
     caisseStateRef.current = { caisseStatus, openedAt, activeSessionId, cashRegisterId }
   }, [caisseStatus, openedAt, activeSessionId, cashRegisterId])
 
+  // Réinitialisation des états locaux lors d'un changement de secteur pour éviter toute contamination visuelle
+  useEffect(() => {
+    setSalesToday([])
+    setRepaymentsToday([])
+    setDepensesToday([])
+    setMovementsHistory([])
+    setClosuresHistory([])
+    setPendingRequests([])
+    setSessionAnterieureOuverte(null)
+    setSessionDuJour(null)
+    setActiveSessionId(null)
+    setCashRegisterId(null)
+    setCaisseStatus('FERMEE')
+    setOpenedAt(null)
+    setInitialCash(0)
+    setInitialMomo(0)
+    setCaisseJourData({
+      especes_du_jour: 0,
+      momo_du_jour: 0,
+      ventes_especes_du_jour: 0,
+      ventes_momo_du_jour: 0,
+      remboursements_especes_du_jour: 0,
+      remboursements_momo_du_jour: 0,
+      nb_ventes: 0,
+    })
+    setFondsActuelsData({
+      fond_initial_especes: 0,
+      fond_initial_momo: 0,
+      fond_actuel_especes: 0,
+      fond_actuel_momo: 0,
+    })
+  }, [currentCompanyId, currentSectorSlug])
+
   // Chargement strict des sessions (source unique de vérité issue de Supabase)
   const loadSessions = useCallback(async () => {
     const compId = currentCompanyId || company?.id
     if (!compId) return
 
     try {
-      const todayStr = new Date().toISOString().split('T')[0]
+      const { todayStr } = getCotonouDates()
       const statusRes = await checkSectorCaisseStatus(compId, currentSectorSlug)
 
       if (statusRes.caisse?.id) {
@@ -580,11 +633,12 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
     if (!currentCompanyId) return
     setLoading(true)
     try {
-      const now = new Date()
-      const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString()
+      const { todayStr: todayBenin } = getCotonouDates()
+      const querySinceIso = new Date(Date.now() - 36 * 3600 * 1000).toISOString()
 
       // 0. Synchronisation persistante Supabase : Caisse active isolée par couple (company_id, sector_slug)
       let resolvedCaisseId: string | null = null
+      let resolvedActiveSessionId: string | null = caisseStateRef.current.activeSessionId
       try {
         const sectorCaisse = await getOrCreateSectorCaisse(currentCompanyId, currentSectorSlug)
         if (sectorCaisse?.id) {
@@ -595,6 +649,7 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
         // Vérifier si une session/caisse est ouverte pour ce secteur (source unique Supabase)
         const statusRes = await checkSectorCaisseStatus(currentCompanyId, currentSectorSlug)
         if (statusRes.session && (statusRes.statusType === 'OUVERTE_AUJOURDHUI' || statusRes.statusType === 'ANTERIEURE_OUVERTE')) {
+          resolvedActiveSessionId = statusRes.session.id
           setActiveSessionId(prev => (prev === statusRes.session!.id ? prev : statusRes.session!.id))
           setCaisseStatus(prev => (prev === 'OUVERTE' ? prev : 'OUVERTE'))
           const newOpAt = statusRes.session.date_ouverture
@@ -603,6 +658,7 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
           setInitialCash(Number(statusRes.session.fond_ouverture_especes) || 0)
           setInitialMomo(Number(statusRes.session.fond_actuel_momo ?? statusRes.session.fond_ouverture_momo) || 0)
         } else {
+          resolvedActiveSessionId = null
           setActiveSessionId(prev => (prev === null ? prev : null))
           setCaisseStatus(prev => (prev === 'FERMEE' ? prev : 'FERMEE'))
           setOpenedAt(prev => (prev === null ? prev : null))
@@ -619,19 +675,26 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
         console.warn('Erreur synchronisation caisse Supabase:', sessErr)
       }
 
-      // 1. Ventes du jour réelles depuis Supabase filtrées strictement par secteur
+      // 1. Ventes du jour réelles depuis Supabase filtrées strictement par secteur et date Cotonou
       const { data: sales, error } = await supabase
         .from('sales_orders')
         .select('*, customer:customers(id, name, ifu_number)')
         .eq('company_id', currentCompanyId)
-        .gte('created_at', startOfDay)
+        .gte('created_at', querySinceIso)
         .order('created_at', { ascending: false })
 
       if (error) console.warn('Erreur chargement sales_orders :', error)
-      const realSales = filterItemsForSector(sales || [], currentSectorSlug)
+      const realSales = filterItemsForSector(sales || [], currentSectorSlug).filter((s: any) => {
+        const sDate = extractCotonouDate(s.order_date, s.created_at)
+        return sDate === todayBenin
+      })
 
       // Parser les paiements de chaque vente (depuis notes, e_mecef_uid ou payment_status)
       const parsedSales = realSales.map((s: any) => {
+        const stUpper = String(s.status || '').toUpperCase()
+        const isCancelledOrAvoir = s.payment_status === 'avoir' || ['AVOIR', 'CANCELLED', 'ANNULE', 'ANNULÉE'].includes(stUpper)
+        const isUnpaidPending = ['pending_cashier', 'pending_delivery'].includes(String(s.status || '').toLowerCase()) && Number(s.paid_amount || 0) <= 0
+
         let payments: { method: string; amount: number }[] = []
         let parsedNotes: any = {}
         if (s.notes) {
@@ -648,33 +711,48 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
             if (s.e_mecef_uid.startsWith('{')) {
               const uMeta = JSON.parse(s.e_mecef_uid)
               if (Array.isArray(uMeta.payments)) payments = uMeta.payments
-              else if (uMeta.pm) payments = [{ method: uMeta.pm, amount: Number(s.paid_amount ?? s.total_amount) || 0 }]
+              else if (uMeta.pm) {
+                const amt = (s.payment_status === 'credit' || s.payment_status === 'en_attente' || isUnpaidPending)
+                  ? Number(s.paid_amount || 0)
+                  : (Number(s.paid_amount ?? s.total_amount) || 0)
+                payments = [{ method: uMeta.pm, amount: amt }]
+              }
             } else {
               s.e_mecef_uid.split('|').forEach((part: string) => {
                 const [k, v] = part.split(':')
-                if (k === 'PAY') payments = [{ method: v, amount: Number(s.paid_amount ?? s.total_amount) || 0 }]
+                if (k === 'PAY') {
+                  const amt = (s.payment_status === 'credit' || s.payment_status === 'en_attente' || isUnpaidPending)
+                    ? Number(s.paid_amount || 0)
+                    : (Number(s.paid_amount ?? s.total_amount) || 0)
+                  payments = [{ method: v, amount: amt }]
+                }
               })
             }
           } catch (e) {}
         }
 
         if (payments.length === 0) {
-          const rawMethod = s.payment_status === 'credit' ? 'credit' : (s.payment_status || s.payment_method || 'especes')
-          payments = [{ method: rawMethod, amount: Number(s.paid_amount ?? s.total_amount) || 0 }]
+          const statusIsMode = isCashPaymentMethod(s.payment_status) || isMomoPaymentMethod(s.payment_status)
+          const rawMethod = s.payment_status === 'credit'
+            ? 'credit'
+            : (s.payment_method || (statusIsMode ? s.payment_status : 'especes'))
+          const amt = (isCancelledOrAvoir || isUnpaidPending || s.payment_status === 'credit' || s.payment_status === 'en_attente')
+            ? Number(s.paid_amount || 0)
+            : (Number(s.paid_amount ?? s.total_amount) || 0)
+          payments = [{ method: rawMethod, amount: amt }]
         }
 
         const clientName = s.customer?.name || s.customer_name || parsedNotes.customer_name || 'Client Comptoir'
 
-        return { ...s, parsedPayments: payments, customer_name: clientName }
+        return { ...s, parsedPayments: payments, customer_name: clientName, isCancelledOrAvoir, isUnpaidPending }
       })
       setSalesToday(parsedSales)
 
-      // 2. Remboursements de créances du jour
+      // 2. Remboursements de créances du jour (strictement isolés par secteur)
       // Source principale : debt_payments (nouvelle table M028)
       let repList: any[] = []
       try {
         const cleanSlug = cleanSectorSlug(currentSectorSlug)
-        const todayBenin = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Porto-Novo' }).format(new Date())
 
         const { data: debtPays } = await supabase
           .from('debt_payments')
@@ -687,15 +765,14 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
           repList = debtPays
             .filter((d: any) => {
               // Filtrer par date réelle d'encaissement (Bénin UTC+1)
-              const rawDate = d.payment_date || d.created_at
-              if (!rawDate) return false
-              const pBenin = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Porto-Novo' }).format(new Date(rawDate))
+              const pBenin = extractCotonouDate(d.payment_date, d.created_at)
               if (pBenin !== todayBenin) return false
 
-              // Filtrer par secteur ou session de caisse
-              const dSector = (d.sector_code || '').toLowerCase().trim().replace(/^sec-/, '')
-              const matchesSector = !cleanSlug || !dSector || dSector === cleanSlug || dSector === 'boutique'
-              const matchesSession = activeSessionId && d.cash_session_id === activeSessionId
+              // Filtrer strictement par secteur ou session de caisse active
+              const dSectorRaw = (d.sector_code || '').toLowerCase().trim().replace(/^sec-/, '')
+              const dSectorCanon = dSectorRaw ? cleanSectorSlug(dSectorRaw) : ''
+              const matchesSector = dSectorCanon ? dSectorCanon === cleanSlug : cleanSlug === 'boutique'
+              const matchesSession = Boolean(resolvedActiveSessionId && d.cash_session_id === resolvedActiveSessionId)
               return matchesSector || matchesSession
             })
             .map((d: any) => ({
@@ -710,16 +787,23 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
       } catch (dpErr) {
         console.warn('debt_payments fetch error :', dpErr)
       }
-      // Source de secours : ancienne table customer_repayments
+      // Source de secours : ancienne table customer_repayments (isolée par secteur & dédupliquée)
       try {
         const { data: repayments } = await supabase
           .from('customer_repayments')
           .select('*, customer:customers(name)')
           .eq('company_id', currentCompanyId)
-          .gte('created_at', startOfDay)
+          .gte('created_at', querySinceIso)
           .order('created_at', { ascending: false })
         if (repayments && repayments.length > 0) {
-          repList = [...repList, ...repayments]
+          const existingIds = new Set(repList.map((r: any) => r.id))
+          const existingRefs = new Set(repList.map((r: any) => r.reference).filter(Boolean))
+          const filteredLegacy = filterItemsForSector(repayments, currentSectorSlug).filter((r: any) => {
+            if (existingIds.has(r.id)) return false
+            if (r.reference && existingRefs.has(r.reference)) return false
+            return extractCotonouDate(r.payment_date || r.repayment_date, r.created_at) === todayBenin
+          })
+          repList = [...repList, ...filteredLegacy]
         }
       } catch (err) {
         console.warn('Fallback customer_repayments :', err)
@@ -732,55 +816,70 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
             .select('*')
             .eq('company_id', currentCompanyId)
             .eq('action', 'REMBOURSEMENT_CREANCE')
-            .gte('created_at', startOfDay)
+            .gte('created_at', querySinceIso)
             .order('created_at', { ascending: false })
           if (auditReps && auditReps.length > 0) {
-            repList = auditReps.map((a: any) => {
-              const det = typeof a.details === 'string' ? JSON.parse(a.details) : (a.details || {})
-              return {
-                id: a.id,
-                created_at: a.created_at,
-                customer_name: det.customer_name || 'Client',
-                amount: Number(det.amount) || 0,
-                payment_method: det.payment_method || 'especes',
-                reference: det.reference || `RC-${a.id.slice(0, 6)}`
-              }
-            })
+            repList = filterItemsForSector(auditReps, currentSectorSlug)
+              .filter((a: any) => extractCotonouDate(null, a.created_at) === todayBenin)
+              .map((a: any) => {
+                const det = typeof a.details === 'string' ? JSON.parse(a.details) : (a.details || {})
+                return {
+                  id: a.id,
+                  created_at: a.created_at,
+                  customer_name: det.customer_name || 'Client',
+                  amount: Number(det.amount) || 0,
+                  payment_method: det.payment_method || 'especes',
+                  reference: det.reference || `RC-${a.id.slice(0, 6)}`
+                }
+              })
           }
         } catch (e) {}
       }
       setRepaymentsToday(repList)
 
-      // 2b. Dépenses d'exploitation réelles du jour depuis 'expenses'
+      // 2b. Dépenses d'exploitation réelles du jour depuis 'expenses' (isolées par secteur & date Cotonou)
       let expList: any[] = []
       try {
         const { data: expData } = await supabase
           .from('expenses')
           .select('*')
           .eq('company_id', currentCompanyId)
-          .gte('created_at', startOfDay)
+          .gte('created_at', querySinceIso)
           .order('created_at', { ascending: false })
-        if (expData) expList = expData
+        if (expData) {
+          expList = filterItemsForSector(expData, currentSectorSlug).filter((e: any) =>
+            extractCotonouDate(e.expense_date || e.date_depense, e.created_at) === todayBenin
+          )
+        }
       } catch (expErr) {
         console.warn('Fallback expenses error:', expErr)
       }
       setDepensesToday(expList)
 
-      // 3. Charger l'Historique réel et persistant des mouvements de caisse (RÈGLE 4)
+      // 3. Charger l'Historique réel et persistant des mouvements de caisse (RÈGLE 4 - isolé par caisse/secteur)
       let allDbMovements: CashMovement[] = []
       try {
         const { data: dbMvts } = await supabase
           .from('caisse_mouvements')
           .select('*')
           .eq('company_id', currentCompanyId)
-          .eq('sector_slug', currentSectorSlug)
           .order('created_at', { ascending: false })
-          .limit(100)
+          .limit(250)
 
         if (dbMvts && dbMvts.length > 0) {
-          allDbMovements = dbMvts.map((m: any) => {
-            const isCash = (m.montant_especes > 0) || (m.type === 'especes') || (!m.montant_momo && m.sens === 'entree')
-            const isMomo = (m.montant_momo > 0) || (m.type === 'momo')
+          const sectorMvts = dbMvts.filter((m: any) => {
+            if (resolvedCaisseId && m.caisse_id === resolvedCaisseId) return true
+            const rawMvtSec = m.sector_slug || m.secteur_slug
+            if (rawMvtSec) return cleanSectorSlug(rawMvtSec) === currentSectorSlug
+            return false
+          })
+
+          allDbMovements = sectorMvts.map((m: any) => {
+            const typeLower = String(m.type || '').toLowerCase()
+            const motifLower = String(m.motif || '').toLowerCase()
+            const isMomo = (Number(m.montant_momo) > 0) || isMomoPaymentMethod(m.type)
+            const isNonCashChannel = ['banque', 'cheque', 'chèque', 'carte', 'virement', 'credit', 'crédit'].some((k) => typeLower.includes(k) || motifLower.includes(k))
+            const isCash = (Number(m.montant_especes) > 0) || isCashPaymentMethod(m.type) || (!isMomo && !isNonCashChannel && Number(m.montant_momo || 0) === 0)
             const channel = (isCash && isMomo) ? 'Tous' : isMomo ? 'MoMo' : 'Espèces'
 
             let movType: CashMovement['type'] = 'ENCAISSEMENT'
@@ -791,11 +890,11 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
               (m.motif && m.motif.toUpperCase().includes('VERSEMENT SERVEUSE'))
             ) {
               movType = 'ENCAISSEMENT VERSEMENT SERVEUSE'
-            } else if (m.type === 'cloture') movType = 'CLOTURE'
-            else if (m.type === 'depense' || m.sens === 'sortie') movType = 'RETRAIT'
-            else if (m.type === 'reglement_client') movType = 'REMBOURSEMENT'
-            else if (m.type === 'ajustement') movType = 'AJUSTEMENT'
-            else if (m.type === 'transfert' || m.type === 'retrait') movType = 'TRANSFERT'
+            } else if (typeLower === 'cloture') movType = 'CLOTURE'
+            else if (typeLower === 'depense' || m.sens === 'sortie' || m.sens === 'debit' || typeLower === 'sortie') movType = 'RETRAIT'
+            else if (typeLower === 'reglement_client') movType = 'REMBOURSEMENT'
+            else if (typeLower === 'ajustement') movType = 'AJUSTEMENT'
+            else if (typeLower === 'transfert' || typeLower === 'retrait') movType = 'TRANSFERT'
 
             const espVal = Number(m.montant_especes) || (isCash ? Number(m.montant) || 0 : 0)
             const momoVal = Number(m.montant_momo) || (isMomo ? Number(m.montant) || 0 : 0)
@@ -809,7 +908,9 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
               amount: Number(m.montant) || 0,
               montant_especes: espVal,
               montant_momo: momoVal,
-              sens: m.sens || 'entree',
+              sens: (m.sens === 'sortie' || m.sens === 'debit' || typeLower === 'sortie') ? 'sortie' as const : 'entree' as const,
+              source_module: m.source_module,
+              raw_type: m.type,
               motif: m.motif || `Mouvement ${m.type}`,
               reference: m.source_id || m.reference_id || `MVT-${m.id.slice(0, 6)}`,
               status: 'VALIDE' as const
@@ -824,48 +925,60 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
       if (allDbMovements.length > 0) {
         setMovementsHistory(allDbMovements)
       } else {
-        const saleMovements: CashMovement[] = (parsedSales || []).map((s: any) => ({
-          id: s.id,
-          created_at: s.created_at,
-          user_name: s.cashier_name || 'Caissier',
-          type: 'ENCAISSEMENT' as const,
-          payment_channel: (s.parsedPayments?.[0]?.method === 'momo' || s.parsedPayments?.[0]?.method === 'MTN_MOMO' || s.parsedPayments?.[0]?.method === 'MOOV_MONEY') ? 'MoMo' as const : 'Espèces' as const,
-          amount: Number(s.total_amount) || 0,
-          montant_especes: s.parsedPayments?.reduce((acc: number, p: any) => (p.method === 'especes' || p.method === 'cash') ? acc + Number(p.amount || 0) : acc, 0) || 0,
-          montant_momo: s.parsedPayments?.reduce((acc: number, p: any) => (p.method === 'momo' || p.method === 'MTN_MOMO' || p.method === 'MOOV_MONEY') ? acc + Number(p.amount || 0) : acc, 0) || 0,
-          sens: 'entree' as const,
-          motif: `Vente ${s.order_number}`,
-          reference: s.order_number,
-          status: 'VALIDE' as const
-        }))
-        const repaymentMovements: CashMovement[] = (repList || []).map((r: any) => ({
-          id: r.id,
-          created_at: r.created_at,
-          user_name: 'Caissier',
-          type: 'REMBOURSEMENT' as const,
-          payment_channel: (r.payment_method?.toLowerCase().includes('mo')) ? 'MoMo' as const : 'Espèces' as const,
-          amount: Number(r.amount) || 0,
-          montant_especes: (r.payment_method?.toLowerCase().includes('mo')) ? 0 : Number(r.amount) || 0,
-          montant_momo: (r.payment_method?.toLowerCase().includes('mo')) ? Number(r.amount) || 0 : 0,
-          sens: 'entree' as const,
-          motif: `Règlement dette ${r.customer_name || ''}`,
-          reference: r.reference || `RC-${r.id.slice(0, 6)}`,
-          status: 'VALIDE' as const
-        }))
-        const depensesMovements: CashMovement[] = (expList || []).map((e: any) => ({
-          id: e.id,
-          created_at: e.created_at,
-          user_name: 'Caissier',
-          type: 'RETRAIT' as const,
-          payment_channel: (e.payment_method?.toLowerCase().includes('mo')) ? 'MoMo' as const : 'Espèces' as const,
-          amount: Number(e.amount) || 0,
-          montant_especes: (e.payment_method?.toLowerCase().includes('mo')) ? 0 : Number(e.amount) || 0,
-          montant_momo: (e.payment_method?.toLowerCase().includes('mo')) ? Number(e.amount) || 0 : 0,
-          sens: 'sortie' as const,
-          motif: e.notes || e.category || 'Dépense',
-          reference: e.expense_number || `DEP-${e.id.slice(0, 6)}`,
-          status: 'VALIDE' as const
-        }))
+        const saleMovements: CashMovement[] = (parsedSales || [])
+          .filter((s: any) => !s.isCancelledOrAvoir && !s.isUnpaidPending)
+          .map((s: any) => {
+            const espSum = s.parsedPayments?.reduce((acc: number, p: any) => isCashPaymentMethod(p.method) ? acc + (Number(p.amount) || 0) : acc, 0) || 0
+            const momoSum = s.parsedPayments?.reduce((acc: number, p: any) => isMomoPaymentMethod(p.method) ? acc + (Number(p.amount) || 0) : acc, 0) || 0
+            return {
+              id: s.id,
+              created_at: s.created_at,
+              user_name: s.cashier_name || 'Caissier',
+              type: 'ENCAISSEMENT' as const,
+              payment_channel: (espSum > 0 && momoSum > 0) ? 'Tous' as const : momoSum > 0 ? 'MoMo' as const : 'Espèces' as const,
+              amount: Number(s.total_amount) || 0,
+              montant_especes: espSum,
+              montant_momo: momoSum,
+              sens: 'entree' as const,
+              motif: `Vente ${s.order_number}`,
+              reference: s.order_number,
+              status: 'VALIDE' as const
+            }
+          })
+        const repaymentMovements: CashMovement[] = (repList || []).map((r: any) => {
+          const isMo = isMomoPaymentMethod(r.payment_method)
+          return {
+            id: r.id,
+            created_at: r.created_at,
+            user_name: 'Caissier',
+            type: 'REMBOURSEMENT' as const,
+            payment_channel: isMo ? 'MoMo' as const : 'Espèces' as const,
+            amount: Number(r.amount) || 0,
+            montant_especes: isMo ? 0 : Number(r.amount) || 0,
+            montant_momo: isMo ? Number(r.amount) || 0 : 0,
+            sens: 'entree' as const,
+            motif: `Règlement dette ${r.customer_name || ''}`,
+            reference: r.reference || `RC-${r.id.slice(0, 6)}`,
+            status: 'VALIDE' as const
+          }
+        })
+        const depensesMovements: CashMovement[] = (expList || []).map((e: any) => {
+          const isMo = isMomoPaymentMethod(e.mode_paiement || e.payment_method)
+          return {
+            id: e.id,
+            created_at: e.created_at,
+            user_name: 'Caissier',
+            type: 'RETRAIT' as const,
+            payment_channel: isMo ? 'MoMo' as const : 'Espèces' as const,
+            amount: Number(e.montant || e.amount) || 0,
+            montant_especes: isMo ? 0 : Number(e.montant || e.amount) || 0,
+            montant_momo: isMo ? Number(e.montant || e.amount) || 0 : 0,
+            sens: 'sortie' as const,
+            motif: e.notes || e.description || e.category || e.categorie || 'Dépense',
+            reference: e.expense_number || `DEP-${e.id.slice(0, 6)}`,
+            status: 'VALIDE' as const
+          }
+        })
         const transferMovements: CashMovement[] = []
 
         setMovementsHistory(
@@ -878,7 +991,7 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
       // 5. Charger les fonds actuels officiels & compteurs journaliers (Isolation Stricte Secteur M048)
       const secId = secteurActif?.id
       const cId = resolvedCaisseId || caisseStateRef.current.cashRegisterId || caisseActive?.id
-      const todayDate = new Date().toISOString().split('T')[0]
+      const todayDate = todayBenin
       if (currentCompanyId && secId) {
         try {
           const fondRes = await getFondsActuelsBySector(currentCompanyId, secId, cId, currentSectorSlug)
@@ -1110,6 +1223,8 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
     window.addEventListener('online', handleWindowFocus)
     window.addEventListener('gestio:caisse_mouvement_created', handleMouvementSync)
     window.addEventListener('gestio:versement_serveur_created', handleMouvementSync)
+    window.addEventListener('gestio:sale_created', handleMouvementSync)
+    window.addEventListener('gestio:transaction_created', handleMouvementSync)
 
     return () => {
       if (debounceTimer) clearTimeout(debounceTimer)
@@ -1117,6 +1232,8 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
       window.removeEventListener('online', handleWindowFocus)
       window.removeEventListener('gestio:caisse_mouvement_created', handleMouvementSync)
       window.removeEventListener('gestio:versement_serveur_created', handleMouvementSync)
+      window.removeEventListener('gestio:sale_created', handleMouvementSync)
+      window.removeEventListener('gestio:transaction_created', handleMouvementSync)
       supabase.removeChannel(channel)
     }
   }, [currentCompanyId, company?.id, currentSectorSlug, loadSessions, loadCaisseData, loadBonsEnAttente, refreshFonds])
@@ -1177,66 +1294,109 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
   //      * Si Écart > 0 : Excédent de caisse
   // =============================================================================
 
-  // 1. Ventes en espèces
+  const todayBeninStr = getCotonouDates().todayStr
+
+  // Horodatage de la dernière clôture effectuée AUJOURD'HUI (évite toute double comptabilisation si réouverture le même jour)
+  const lastClosureTodayMs = useMemo(() => {
+    let maxMs = 0
+    if (Array.isArray(closuresHistory)) {
+      closuresHistory.forEach((cl: any) => {
+        const dt = cl.closed_at || cl.created_at
+        if (dt && extractCotonouDate(null, dt) === todayBeninStr) {
+          const ms = new Date(dt).getTime()
+          if (!isNaN(ms) && ms > maxMs) maxMs = ms
+        }
+      })
+    }
+    const sessStatus = String(sessionDuJour?.statut || '').toLowerCase()
+    if ((sessStatus === 'fermee' || sessStatus === 'fermée' || sessStatus === 'cloturee' || sessStatus === 'clôturée' || sessStatus === 'closed') && (sessionDuJour?.date_fermeture || sessionDuJour?.updated_at)) {
+      const dt = sessionDuJour.date_fermeture || sessionDuJour.updated_at
+      if (extractCotonouDate(null, dt) === todayBeninStr) {
+        const ms = new Date(dt).getTime()
+        if (!isNaN(ms) && ms > maxMs) maxMs = ms
+      }
+    }
+    return maxMs
+  }, [closuresHistory, sessionDuJour, todayBeninStr])
+
+  const activeSalesToday = useMemo(() => {
+    return salesToday.filter((s: any) => {
+      if (s.isCancelledOrAvoir || s.isUnpaidPending) return false
+      if (lastClosureTodayMs > 0) {
+        const ts = new Date(s.paid_at || s.updated_at || s.created_at || 0).getTime()
+        return !isNaN(ts) && ts > lastClosureTodayMs
+      }
+      return true
+    })
+  }, [salesToday, lastClosureTodayMs])
+
+  const activeRepaymentsToday = useMemo(() => {
+    return repaymentsToday.filter((r: any) => {
+      if (lastClosureTodayMs > 0) {
+        const ts = new Date(r.created_at || r.payment_date || 0).getTime()
+        return !isNaN(ts) && ts > lastClosureTodayMs
+      }
+      return true
+    })
+  }, [repaymentsToday, lastClosureTodayMs])
+
+  // 1. Ventes en espèces (ventes actives non clôturées, tous formats espèces confondus)
   const ventesEspeces = useMemo(() => {
-    return salesToday.reduce((sum, s) => {
-      if (Array.isArray(s.parsedPayments)) {
+    return activeSalesToday.reduce((sum, s) => {
+      if (Array.isArray(s.parsedPayments) && s.parsedPayments.length > 0) {
         const cashPart = s.parsedPayments
-          .filter((p: any) => p.method === 'cash' || p.method === 'especes')
+          .filter((p: any) => isCashPaymentMethod(p.method))
           .reduce((acc: number, p: any) => acc + (Number(p.amount) || 0), 0)
         return sum + cashPart
       }
-      return sum + ((s.payment_method === 'cash' || s.payment_method === 'especes') ? Number(s.total_amount) || 0 : 0)
+      const fallbackAmt = (s.payment_status === 'credit' || s.payment_status === 'en_attente')
+        ? (Number(s.paid_amount) || 0)
+        : (Number(s.paid_amount ?? s.total_amount) || 0)
+      return sum + (isCashPaymentMethod(s.payment_method || s.payment_status) ? fallbackAmt : 0)
     }, 0)
-  }, [salesToday])
+  }, [activeSalesToday])
 
-  // 2. Ventes en MoMo
+  // 2. Ventes en MoMo (tous opérateurs Mobile Money : MTN, Moov, Flooz, Wave, Orange, Celtiis...)
   const ventesMomo = useMemo(() => {
-    return salesToday.reduce((sum, s) => {
-      if (Array.isArray(s.parsedPayments)) {
+    return activeSalesToday.reduce((sum, s) => {
+      if (Array.isArray(s.parsedPayments) && s.parsedPayments.length > 0) {
         const momoPart = s.parsedPayments
-          .filter((p: any) => p.method.includes('momo') || p.method.includes('wave') || p.method.includes('flooz'))
+          .filter((p: any) => isMomoPaymentMethod(p.method))
           .reduce((acc: number, p: any) => acc + (Number(p.amount) || 0), 0)
         return sum + momoPart
       }
-      return sum + ((s.payment_method && (s.payment_method.includes('momo') || s.payment_method.includes('wave'))) ? Number(s.total_amount) || 0 : 0)
+      const fallbackAmt = (s.payment_status === 'credit' || s.payment_status === 'en_attente')
+        ? (Number(s.paid_amount) || 0)
+        : (Number(s.paid_amount ?? s.total_amount) || 0)
+      return sum + (isMomoPaymentMethod(s.payment_method || s.payment_status) ? fallbackAmt : 0)
     }, 0)
-  }, [salesToday])
+  }, [activeSalesToday])
 
   // 3. Remboursements créances en espèces
   const remboursementsEspeces = useMemo(() => {
-    return repaymentsToday
-      .filter((r) => {
-        const m = (r.payment_method || '').toLowerCase()
-        return m === 'cash' || m === 'espèces' || m === 'especes'
-      })
+    return activeRepaymentsToday
+      .filter((r) => isCashPaymentMethod(r.payment_method))
       .reduce((sum, r) => sum + (Number(r.amount) || 0), 0)
-  }, [repaymentsToday])
+  }, [activeRepaymentsToday])
 
   // 4. Remboursements créances en MoMo
   const remboursementsMomo = useMemo(() => {
-    return repaymentsToday
-      .filter((r) => {
-        const m = (r.payment_method || '').toLowerCase()
-        return m.includes('momo') || m.includes('wave') || m.includes('moov') || m.includes('flooz')
-      })
+    return activeRepaymentsToday
+      .filter((r) => isMomoPaymentMethod(r.payment_method))
       .reduce((sum, r) => sum + (Number(r.amount) || 0), 0)
-  }, [repaymentsToday])
-
-  // 5. Total entrées du jour
-  const totalEntreesDuJour = ventesEspeces + ventesMomo + remboursementsEspeces + remboursementsMomo
+  }, [activeRepaymentsToday])
 
   // Dépenses espèces du jour
   const depensesEspeces = useMemo(() => {
     return depensesToday
-      .filter((d) => ['espece', 'especes', 'cash'].includes((d.mode_paiement || d.payment_method || '').toLowerCase()))
+      .filter((d) => isCashPaymentMethod(d.mode_paiement || d.payment_method))
       .reduce((sum, d) => sum + (Number(d.montant || d.amount) || 0), 0)
   }, [depensesToday])
 
   // Dépenses MoMo du jour
   const depensesMomo = useMemo(() => {
     return depensesToday
-      .filter((d) => !['espece', 'especes', 'cash'].includes((d.mode_paiement || d.payment_method || '').toLowerCase()))
+      .filter((d) => isMomoPaymentMethod(d.mode_paiement || d.payment_method))
       .reduce((sum, d) => sum + (Number(d.montant || d.amount) || 0), 0)
   }, [depensesToday])
 
@@ -1272,87 +1432,120 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
   const sumRemboursements = (Number(remboursementsEspeces) || 0) + (Number(remboursementsMomo) || 0)
 
   // 1. Compteurs Du Jour (Intègre systématiquement ventes du jour + recouvrements de créances)
-  // RÈGLE COMPTABLE STRICTE : En session FERMÉE, les encaissements de session en cours sont à 0
-  const totalVentesEsp = (caisseJourData.ventes_especes_du_jour > 0)
-    ? caisseJourData.ventes_especes_du_jour
-    : sumVentesEspeces
+  const totalVentesEsp = lastClosureTodayMs > 0
+    ? sumVentesEspeces
+    : Math.max(Number(caisseJourData.ventes_especes_du_jour) || 0, sumVentesEspeces)
 
-  const totalRembEsp = (caisseJourData.remboursements_especes_du_jour > 0)
-    ? caisseJourData.remboursements_especes_du_jour
-    : (Number(remboursementsEspeces) || 0)
+  const totalRembEsp = lastClosureTodayMs > 0
+    ? (Number(remboursementsEspeces) || 0)
+    : Math.max(Number(caisseJourData.remboursements_especes_du_jour) || 0, Number(remboursementsEspeces) || 0)
 
   // SYNCHRONISATION ABSOLUE AVEC L'HISTORIQUE RÉEL DES MOUVEMENTS (RÈGLE 4)
-  // Prise en compte immédiate des encaissements, versements serveuses et entrées de caisse validés
-  const todayBeninStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Porto-Novo' }).format(new Date())
-
-  const mvtEntreesEspeces = movementsHistory
-    .filter((m: any) => {
-      if (m.type === 'CLOTURE' || m.type === 'AJUSTEMENT' || m.type === 'RETRAIT' || m.sens === 'sortie') return false
-      const mDate = m.created_at ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Porto-Novo' }).format(new Date(m.created_at)) : todayBeninStr
-      return mDate === todayBeninStr
+  // Prise en compte immédiate des encaissements, versements serveuses et entrées de caisse validés (hors mouvements déjà clôturés)
+  const activeMovementsToday = useMemo(() => {
+    return movementsHistory.filter((m: any) => {
+      if (m.created_at) {
+        if (extractCotonouDate(null, m.created_at) !== todayBeninStr) return false
+        if (lastClosureTodayMs > 0) {
+          const ts = new Date(m.created_at).getTime()
+          if (!isNaN(ts) && ts <= lastClosureTodayMs) return false
+        }
+      }
+      return true
     })
+  }, [movementsHistory, todayBeninStr, lastClosureTodayMs])
+
+  const mvtEntreesEspeces = activeMovementsToday
+    .filter((m: any) => !(m.type === 'CLOTURE' || m.type === 'AJUSTEMENT' || m.type === 'RETRAIT' || m.sens === 'sortie'))
     .reduce((sum: number, m: any) => {
-      const esp = Number(m.montant_especes) || (['Espèces', 'especes', 'cash'].includes(m.payment_channel) ? Number(m.amount) || 0 : 0)
+      const esp = Number(m.montant_especes) || (isCashPaymentMethod(m.payment_channel) ? Number(m.amount) || 0 : 0)
       return sum + esp
     }, 0)
 
-  const mvtEntreesMomo = movementsHistory
+  const mvtEntreesMomo = activeMovementsToday
+    .filter((m: any) => !(m.type === 'CLOTURE' || m.type === 'AJUSTEMENT' || m.type === 'RETRAIT' || m.sens === 'sortie'))
+    .reduce((sum: number, m: any) => {
+      const mo = Number(m.montant_momo) || (isMomoPaymentMethod(m.payment_channel) ? Number(m.amount) || 0 : 0)
+      return sum + mo
+    }, 0)
+
+  // Remboursements / Avoirs clients payés en espèces ou MoMo (à déduire des encaissements nets)
+  const mvtSortiesAvoirsEsp = activeMovementsToday
     .filter((m: any) => {
-      if (m.type === 'CLOTURE' || m.type === 'AJUSTEMENT' || m.type === 'RETRAIT' || m.sens === 'sortie') return false
-      const mDate = m.created_at ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Porto-Novo' }).format(new Date(m.created_at)) : todayBeninStr
-      return mDate === todayBeninStr
+      const rt = String(m.raw_type || m.type || '').toLowerCase()
+      const motifLower = String(m.motif || '').toLowerCase()
+      const isAvoirOut = (m.sens === 'sortie' || rt === 'sortie' || rt === 'sortie_avoir') &&
+        (m.source_module === 'factures_avoirs' || rt === 'sortie_avoir' || motifLower.includes('avoir'))
+      return isAvoirOut
     })
     .reduce((sum: number, m: any) => {
-      const mo = Number(m.montant_momo) || (['MoMo', 'momo', 'wave', 'mtn', 'moov'].includes(m.payment_channel) ? Number(m.amount) || 0 : 0)
+      const esp = Number(m.montant_especes) || (isCashPaymentMethod(m.payment_channel) ? Number(m.amount) || 0 : 0)
+      return sum + esp
+    }, 0)
+
+  const mvtSortiesAvoirsMomo = activeMovementsToday
+    .filter((m: any) => {
+      const rt = String(m.raw_type || m.type || '').toLowerCase()
+      const motifLower = String(m.motif || '').toLowerCase()
+      const isAvoirOut = (m.sens === 'sortie' || rt === 'sortie' || rt === 'sortie_avoir') &&
+        (m.source_module === 'factures_avoirs' || rt === 'sortie_avoir' || motifLower.includes('avoir'))
+      return isAvoirOut
+    })
+    .reduce((sum: number, m: any) => {
+      const mo = Number(m.montant_momo) || (isMomoPaymentMethod(m.payment_channel) ? Number(m.amount) || 0 : 0)
       return sum + mo
     }, 0)
 
   // Synchronisation stricte avec les versements serveuses Bar/Restaurant
-  const mvtVersementsEsp = movementsHistory
+  const mvtVersementsEsp = activeMovementsToday
     .filter((m: any) => {
       if (m.sens === 'sortie' || m.type === 'RETRAIT' || m.type === 'CLOTURE' || m.type === 'AJUSTEMENT') return false
-      const isVersement = m.type === 'ENCAISSEMENT VERSEMENT SERVEUSE' || m.source_module === 'restaurant_serveurs' || m.source_module === 'restaurant_cloture_session' || (m.motif && m.motif.toUpperCase().includes('VERSEMENT SERVEUSE'))
-      if (!isVersement) return false
-      const mDate = m.created_at ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Porto-Novo' }).format(new Date(m.created_at)) : todayBeninStr
-      return mDate === todayBeninStr
+      return m.type === 'ENCAISSEMENT VERSEMENT SERVEUSE' || m.source_module === 'restaurant_serveurs' || m.source_module === 'restaurant_cloture_session' || (m.motif && m.motif.toUpperCase().includes('VERSEMENT SERVEUSE'))
     })
     .reduce((sum: number, m: any) => {
-      const esp = Number(m.montant_especes) || (['Espèces', 'especes', 'cash'].includes(m.payment_channel) ? Number(m.amount) || 0 : 0)
+      const esp = Number(m.montant_especes) || (isCashPaymentMethod(m.payment_channel) ? Number(m.amount) || 0 : 0)
       return sum + esp
     }, 0)
 
-  const mvtVersementsMomo = movementsHistory
+  const mvtVersementsMomo = activeMovementsToday
     .filter((m: any) => {
       if (m.sens === 'sortie' || m.type === 'RETRAIT' || m.type === 'CLOTURE' || m.type === 'AJUSTEMENT') return false
-      const isVersement = m.type === 'ENCAISSEMENT VERSEMENT SERVEUSE' || m.source_module === 'restaurant_serveurs' || m.source_module === 'restaurant_cloture_session' || (m.motif && m.motif.toUpperCase().includes('VERSEMENT SERVEUSE'))
-      if (!isVersement) return false
-      const mDate = m.created_at ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Porto-Novo' }).format(new Date(m.created_at)) : todayBeninStr
-      return mDate === todayBeninStr
+      return m.type === 'ENCAISSEMENT VERSEMENT SERVEUSE' || m.source_module === 'restaurant_serveurs' || m.source_module === 'restaurant_cloture_session' || (m.motif && m.motif.toUpperCase().includes('VERSEMENT SERVEUSE'))
     })
     .reduce((sum: number, m: any) => {
-      const mo = Number(m.montant_momo) || (['MoMo', 'momo', 'wave', 'mtn', 'moov'].includes(m.payment_channel) ? Number(m.amount) || 0 : 0)
+      const mo = Number(m.montant_momo) || (isMomoPaymentMethod(m.payment_channel) ? Number(m.amount) || 0 : 0)
       return sum + mo
     }, 0)
 
+  const unclosedNetEsp = Math.max(0, Math.max(totalVentesEsp + totalRembEsp + mvtVersementsEsp, mvtEntreesEspeces) - mvtSortiesAvoirsEsp)
+  const hasUnclosedReceiptsEsp = (totalVentesEsp + totalRembEsp + mvtVersementsEsp + mvtEntreesEspeces) > 0
+
   const especesDuJour = caisseStatus === 'FERMEE'
-    ? 0
-    : Math.max(totalVentesEsp + totalRembEsp + mvtVersementsEsp, mvtEntreesEspeces, Number(sessionDuJour?.especes_du_jour) || 0)
+    ? (hasUnclosedReceiptsEsp ? unclosedNetEsp : 0)
+    : Math.max(0, Math.max(totalVentesEsp + totalRembEsp + mvtVersementsEsp, mvtEntreesEspeces, Number(sessionDuJour?.especes_du_jour) || 0) - mvtSortiesAvoirsEsp)
 
-  const totalVentesMoMo = (caisseJourData.ventes_momo_du_jour > 0)
-    ? caisseJourData.ventes_momo_du_jour
-    : sumVentesMomo
+  const totalVentesMoMo = lastClosureTodayMs > 0
+    ? sumVentesMomo
+    : Math.max(Number(caisseJourData.ventes_momo_du_jour) || 0, sumVentesMomo)
 
-  const totalRembMoMo = (caisseJourData.remboursements_momo_du_jour > 0)
-    ? caisseJourData.remboursements_momo_du_jour
-    : (Number(remboursementsMomo) || 0)
+  const totalRembMoMo = lastClosureTodayMs > 0
+    ? (Number(remboursementsMomo) || 0)
+    : Math.max(Number(caisseJourData.remboursements_momo_du_jour) || 0, Number(remboursementsMomo) || 0)
+
+  const unclosedNetMoMo = Math.max(0, Math.max(totalVentesMoMo + totalRembMoMo + mvtVersementsMomo, mvtEntreesMomo) - mvtSortiesAvoirsMomo)
+  const hasUnclosedReceiptsMomo = (totalVentesMoMo + totalRembMoMo + mvtVersementsMomo + mvtEntreesMomo) > 0
 
   const momoDuJour = caisseStatus === 'FERMEE'
-    ? 0
-    : Math.max(totalVentesMoMo + totalRembMoMo + mvtVersementsMomo, mvtEntreesMomo, Number(sessionDuJour?.momo_du_jour) || 0)
+    ? (hasUnclosedReceiptsMomo ? unclosedNetMoMo : 0)
+    : Math.max(0, Math.max(totalVentesMoMo + totalRembMoMo + mvtVersementsMomo, mvtEntreesMomo, Number(sessionDuJour?.momo_du_jour) || 0) - mvtSortiesAvoirsMomo)
 
+  // 5. Total entrées du jour
+  const totalEntreesDuJour = especesDuJour + momoDuJour
+
+  const validSalesTodayCount = salesToday.filter((s: any) => !s.isCancelledOrAvoir && !s.isUnpaidPending).length
   const nbVentesDuJour = caisseJourData.nb_ventes > 0
     ? caisseJourData.nb_ventes
-    : salesToday.length
+    : validSalesTodayCount
 
   const depensesEspecesJour = sumDepensesEspeces
   const depensesMomoJour = sumDepensesMomo
@@ -1407,10 +1600,10 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
   // 5. Fond théorique actuel global
   const fondTheoriqueActuel = fondActuelEspeces + fondActuelMomo
 
-  // CA total des ventes du jour (tous modes confondus, hors avoirs)
+  // CA total des ventes du jour (tous modes confondus, hors avoirs, annulations et commandes non payées)
   const caDuJour = useMemo(() => {
     return salesToday
-      .filter((s) => s.payment_status !== 'avoir' && s.status !== 'AVOIR')
+      .filter((s: any) => !s.isCancelledOrAvoir && !s.isUnpaidPending && s.payment_status !== 'avoir' && s.status !== 'AVOIR')
       .reduce((sum, s) => sum + (Number(s.total_amount) || 0), 0)
   }, [salesToday])
 
@@ -2754,7 +2947,9 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
             {fmt(especesDuJour)}
           </p>
           <p className="text-[10px] text-slate-400 mt-2 border-t border-slate-100 pt-1.5">
-            Net: +{fmt(ventesEspeces)} / +{fmt(remboursementsEspeces)} FCFA
+            {caisseStatus === 'FERMEE' && especesDuJour === 0 && lastClosureTodayMs > 0
+              ? 'Session clôturée'
+              : `Net: +${fmt(totalVentesEsp + mvtVersementsEsp)} / +${fmt(totalRembEsp)} FCFA`}
           </p>
         </div>
 
@@ -2772,7 +2967,9 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
             {fmt(momoDuJour)}
           </p>
           <p className="text-[10px] text-slate-400 mt-2 border-t border-slate-100 pt-1.5">
-            Net: +{fmt(ventesMomo)} / +{fmt(remboursementsMomo)} FCFA
+            {caisseStatus === 'FERMEE' && momoDuJour === 0 && lastClosureTodayMs > 0
+              ? 'Session clôturée'
+              : `Net: +${fmt(totalVentesMoMo + mvtVersementsMomo)} / +${fmt(totalRembMoMo)} FCFA`}
           </p>
         </div>
 

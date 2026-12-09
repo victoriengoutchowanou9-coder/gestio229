@@ -67,11 +67,18 @@ export interface CaisseStatusResult {
 export function cleanSectorSlug(slug?: string | null): string {
   if (!slug) return 'boutique'
   const clean = String(slug).toLowerCase().trim().replace(/^sec-/, '')
-  if (clean === 'station' || clean === 'stationservice') return 'station-service'
-  if (clean === 'microfinance-tontine' || clean === 'tontine') return 'microfinance'
-  if (clean === 'location' || clean === 'gestion-locative' || clean === 'gestion_locative') return 'immobilier'
-  if (clean === 'agro-business' || clean === 'agro') return 'agrobusiness'
-  if (clean === 'bar' || clean === 'bar-restaurant' || clean === 'bar_restaurant' || clean === 'bar-restaurant-maquis' || clean === 'maquis' || clean === 'fast-food') return 'restaurant'
+  if (clean === 'impression' || clean === 'imprimerie') return 'imprimerie'
+  if (clean === 'station' || clean === 'stationservice' || clean === 'station-service') return 'station-service'
+  if (clean === 'microfinance-tontine' || clean === 'tontine' || clean === 'microfinance') return 'microfinance'
+  if (clean === 'location' || clean === 'gestion-locative' || clean === 'gestion_locative' || clean === 'locatif' || clean === 'locative' || clean === 'immobilier') return 'immobilier'
+  if (clean === 'agro-business' || clean === 'agro' || clean === 'agrobusiness') return 'agrobusiness'
+  if (clean === 'bar' || clean === 'bar-restaurant' || clean === 'bar_restaurant' || clean === 'bar-restaurant-maquis' || clean === 'maquis' || clean === 'fast-food' || clean === 'fastfood' || clean === 'restaurant') return 'restaurant'
+  if (clean === 'brasserie' || clean === 'brasserie-depot-boissons' || clean === 'depot-boissons' || clean === 'depot_boissons' || clean === 'depot' || clean === 'boissons') return 'brasserie'
+  if (clean === 'supermarche' || clean === 'superette' || clean === 'supermarche-alimentation' || clean === 'supermarché' || clean === 'supérette') return 'supermarche'
+  if (clean === 'pharmacie' || clean === 'depot-medical' || clean === 'pharmacie-depot') return 'pharmacie'
+  if (clean === 'cosmetique' || clean === 'cosmetiques') return 'cosmetiques'
+  if (clean === 'poissonnerie' || clean === 'poissons' || clean === 'chambre-froide') return 'poissonnerie'
+  if (clean === 'boutique' || clean === 'commerce-general' || clean === 'general') return 'boutique'
   return clean
 }
 
@@ -95,26 +102,33 @@ export async function getOrCreateSectorCaisse(
 
   const promise = (async (): Promise<CaisseEntity | null> => {
     const eqSlugs = [clean, sectorSlug.toLowerCase().trim().replace(/^sec-/, '')]
-    if (clean === 'imprimerie' || clean === 'impression') eqSlugs.push('imprimerie', 'impression')
-    if (clean === 'station' || clean === 'station-service') eqSlugs.push('station', 'station-service')
-    if (clean === 'immobilier' || clean === 'location' || clean === 'locatif' || clean === 'locative') eqSlugs.push('immobilier', 'location', 'locatif', 'locative')
-    if (clean === 'agrobusiness' || clean === 'agro') eqSlugs.push('agrobusiness', 'agro')
-    if (clean === 'cosmetiques' || clean === 'cosmetique') eqSlugs.push('cosmetiques', 'cosmetique')
+    if (clean === 'imprimerie') eqSlugs.push('imprimerie', 'impression')
+    if (clean === 'station-service') eqSlugs.push('station', 'station-service', 'stationservice')
+    if (clean === 'immobilier') eqSlugs.push('immobilier', 'location', 'locatif', 'locative', 'gestion-locative')
+    if (clean === 'agrobusiness') eqSlugs.push('agrobusiness', 'agro', 'agro-business')
+    if (clean === 'cosmetiques') eqSlugs.push('cosmetiques', 'cosmetique')
+    if (clean === 'restaurant') eqSlugs.push('restaurant', 'bar', 'bar-restaurant', 'bar_restaurant', 'bar-restaurant-maquis', 'maquis', 'fast-food', 'fastfood')
+    if (clean === 'brasserie') eqSlugs.push('brasserie', 'brasserie-depot-boissons', 'depot-boissons', 'depot_boissons')
+    if (clean === 'supermarche') eqSlugs.push('supermarche', 'superette', 'supermarche-alimentation')
+    if (clean === 'pharmacie') eqSlugs.push('pharmacie', 'depot-medical', 'pharmacie-depot')
     const uniqueEq = Array.from(new Set(eqSlugs)).filter(Boolean)
     const orFilter = uniqueEq.map((s) => `sector_slug.eq.${s},secteur_slug.eq.${s}`).join(',')
 
     try {
-      // 1. Chercher la caisse existante pour ce secteur
+      // 1. Chercher la caisse existante pour ce secteur (priorité à une caisse ouverte si plusieurs lignes existent)
       const { data: existing, error } = await supabase
         .from('caisses')
         .select('*')
         .eq('company_id', companyId)
         .or(orFilter)
         .order('created_at', { ascending: true })
-        .limit(1)
+        .limit(10)
 
       if (!error && existing && existing.length > 0) {
-        return existing[0] as CaisseEntity
+        const openMatch = existing.find((c: any) =>
+          ['ouverte', 'open'].includes(String(c.statut || '').toLowerCase()) || c.is_open === true
+        )
+        return (openMatch || existing[0]) as CaisseEntity
       }
 
       // 2. Si aucune caisse n'existe pour ce secteur, créer la caisse attitrée avec UUID BDD réel
@@ -211,7 +225,7 @@ export async function checkSectorCaisseStatus(
       .select('*')
       .eq('company_id', companyId)
       .or(`caisse_id.eq.${caisse.id},sector_slug.eq.${clean},secteur_slug.eq.${clean}`)
-      .in('statut', ['ouverte', 'open'])
+      .in('statut', ['ouverte', 'open', 'OUVERTE', 'OPEN'])
       .is('date_fermeture', null)
       .order('date_ouverture', { ascending: false })
       .limit(1)
@@ -259,7 +273,8 @@ export async function checkSectorCaisseStatus(
       .eq('id', caisse.id)
       .maybeSingle()
 
-    if (caisseRecord && (caisseRecord.statut === 'ouverte' || caisseRecord.statut === 'open' || caisseRecord.is_open === true) && !caisseRecord.date_fermeture) {
+    const cStatut = String(caisseRecord?.statut || '').toLowerCase()
+    if (caisseRecord && (cStatut === 'ouverte' || cStatut === 'open' || caisseRecord.is_open === true) && !caisseRecord.date_fermeture) {
       const openDate = new Date(caisseRecord.date_ouverture || caisseRecord.created_at)
       const now = new Date()
       const isDiffDate =
@@ -283,6 +298,7 @@ export async function checkSectorCaisseStatus(
         statut: 'ouverte',
         date_ouverture: caisseRecord.date_ouverture || caisseRecord.created_at,
         fond_ouverture_especes: Number(caisseRecord.fond_ouverture_especes) || 0,
+        fond_actuel_momo: Number(caisseRecord.fond_ouverture_momo) || 0,
         ouvert_par_nom: caisseRecord.ouvert_par || 'Caissier',
       }
 
@@ -300,6 +316,71 @@ export async function checkSectorCaisseStatus(
       }
     }
   } catch (e2) {}
+
+  // 3. Fallback synchronisé avec cash_sessions (même source que getCurrentCashSession dans POSPage)
+  try {
+    const { data: openCashSessions } = await supabase
+      .from('cash_sessions')
+      .select('*, cashier:user_profiles!cashier_id(id, full_name, username)')
+      .eq('company_id', companyId)
+      .in('status', ['ouverte', 'open', 'OUVERTE', 'OPEN'])
+      .is('closed_at', null)
+      .order('opened_at', { ascending: false })
+      .limit(20)
+
+    if (openCashSessions && openCashSessions.length > 0) {
+      const matched = openCashSessions.find((s: any) => {
+        if (s.sector_slug) return cleanSectorSlug(s.sector_slug) === clean
+        if (s.closing_notes && typeof s.closing_notes === 'string') {
+          if (s.closing_notes.includes(`[SECTOR:${clean}]`)) return true
+          if (s.closing_notes.includes(`[CAISSE:${caisse.id}]`)) return true
+        }
+        return clean === 'boutique'
+      })
+
+      if (matched) {
+        const openDate = new Date(matched.opened_at)
+        const now = new Date()
+        const isDiffDate =
+          openDate.getFullYear() !== now.getFullYear() ||
+          openDate.getMonth() !== now.getMonth() ||
+          openDate.getDate() !== now.getDate()
+
+        const heureStr = !isNaN(openDate.getTime())
+          ? openDate.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })
+          : '--:--'
+
+        const dateStr = !isNaN(openDate.getTime())
+          ? openDate.toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+          : ''
+
+        const simulatedSession: CaisseSessionEntity = {
+          id: matched.id,
+          caisse_id: caisse.id,
+          company_id: companyId,
+          sector_slug: clean,
+          statut: 'ouverte',
+          date_ouverture: matched.opened_at,
+          fond_ouverture_especes: Number(matched.opening_cash) || 0,
+          fond_actuel_momo: Number(matched.opening_momo) || 0,
+          ouvert_par_nom: matched.cashier?.full_name || matched.cashier?.username || 'Caissier',
+        }
+
+        return {
+          caisse,
+          session: simulatedSession,
+          statusType: isDiffDate ? 'ANTERIEURE_OUVERTE' : 'OUVERTE_AUJOURDHUI',
+          isPreviousDay: isDiffDate,
+          isTodayOpen: !isDiffDate,
+          caisseCode: caisse.code,
+          caisseNom: caisse.nom,
+          heureOuverture: heureStr,
+          dateOuvertureFormatee: dateStr,
+          ouvertParNom: simulatedSession.ouvert_par_nom || 'Caissier',
+        }
+      }
+    }
+  } catch (e3) {}
 
   return defaultRes
 }
@@ -1592,9 +1673,11 @@ export async function enregistrerMouvementCaisse(
     if (!targetCaisseId) return
 
     // 2. Déterminer le sens du flux
+    const sensLower = String(params.sens || '').toLowerCase()
+    const typeLower = String(params.type || '').toLowerCase()
     const isSortie = params.sens
-      ? params.sens === 'sortie'
-      : ['depense', 'paiement_fournisseur', 'retrait', 'cloture'].includes(params.type)
+      ? (sensLower === 'sortie' || sensLower === 'debit')
+      : ['depense', 'paiement_fournisseur', 'retrait', 'cloture', 'sortie', 'remboursement', 'avoir'].includes(typeLower)
 
     const sens: 'entree' | 'sortie' = isSortie ? 'sortie' : 'entree'
     const esp = Math.round(Number(params.montant_especes) || 0)
@@ -1721,7 +1804,7 @@ export async function getSectorCaisseClosures(
       .select('*, caisse:caisses(code, nom)')
       .eq('company_id', companyId)
       .eq('caisse_id', caisseId)
-      .in('statut', ['fermee', 'cloturee'])
+      .in('statut', ['fermee', 'fermée', 'cloturee', 'clôturée', 'closed'])
       .order('date_fermeture', { ascending: false })
       .limit(limit)
 
