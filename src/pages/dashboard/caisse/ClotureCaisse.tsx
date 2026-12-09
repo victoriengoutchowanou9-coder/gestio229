@@ -301,78 +301,88 @@ export const ClotureCaisse: React.FC = () => {
         } catch (_) {}
       }
 
-      // ── Envoi automatique instantané du rapport PDF consolidé dès validation ──
+      // ── Envoi automatique asynchrone du rapport PDF dès validation (jamais bloquant pour la clôture) ──
+      const repData = construireDonneesRapport()
+      const totalSolde = lignes.reduce((s, l) => s + (l.soldeActuel || 0), 0)
+      const activeSiteId = typeof window !== 'undefined'
+        ? (localStorage.getItem('gestio229_active_site_id') || localStorage.getItem('gestio229_active_activity_id') || undefined)
+        : undefined
+
+      let targetEmails: string[] = []
       try {
-        const repData = construireDonneesRapport()
-        const { blob } = genererRapportCaissePDF(repData, { save: false })
-        const pdfBase64 = await blobToBase64(blob)
-
-        let targetEmails: string[] = []
-        try {
-          const actifs = await getDestinatairesActifs(companyId)
-          targetEmails = actifs.map((d) => d.email.trim().toLowerCase()).filter(Boolean)
-        } catch (_) {}
-
-        if (user?.email) targetEmails.push(user.email.trim().toLowerCase())
-        try {
-          const { data: comp } = await supabase.from('companies').select('email').eq('id', companyId).maybeSingle()
-          if (comp?.email) targetEmails.push(comp.email.trim().toLowerCase())
-        } catch (_) {}
-
-        targetEmails = Array.from(new Set(targetEmails.filter(Boolean)))
-        const totalSolde = lignes.reduce((s, l) => s + (l.soldeActuel || 0), 0)
-
-        const res = await envoyerRapportCaisseMail({
+        const actifs = await getDestinatairesActifs(companyId, {
           companyId,
-          secteurId: currentSectorSlug || 'multi-secteurs',
-          date: dateCloture,
-          pdfBase64,
-          emails: targetEmails.length > 0 ? targetEmails : undefined,
-          metadata: {
-            secteurNom: currentSectorSlug ? `Secteur ${currentSectorSlug.toUpperCase()}` : 'Synthèse Multi-Secteurs',
-            entreprise: user?.user_metadata?.company_name || 'GESTIO 229',
-            caisseReference: 'Consolidation Caisses',
-            caissiere: user?.user_metadata?.full_name || user?.email || 'Gestionnaire Caisse',
-            fermePar: user?.user_metadata?.full_name || user?.email || 'Gestionnaire Caisse',
-            nomCaissier: user?.user_metadata?.full_name || user?.email || 'Gestionnaire Caisse',
-            operateur: user?.user_metadata?.full_name || user?.email || 'Gestionnaire Caisse',
-            totalReel: totalSolde,
-            caDuJour: repData.synthese.caDuJour,
-            especesDuJour: repData.synthese.especesDuJour,
-            momoDuJour: repData.synthese.momoDuJour,
-            fondInitialEspeces: repData.synthese.fondInitialEspeces || 0,
-            encaissementsEspeces: repData.synthese.encaissementsEspeces || 0,
-            depensesEspeces: repData.synthese.depensesEspeces || 0,
-            depensesMomo: repData.synthese.depensesMomo || 0,
-            fondTheoriqueEspeces: repData.synthese.fondTheoriqueEspeces || 0,
-            fondReelEspeces: repData.synthese.fondReelEspeces || 0,
-            ecartEspeces: repData.synthese.ecartEspeces || 0,
-            totalDepensesJour: (repData.synthese.depensesEspeces || 0) + (repData.synthese.depensesMomo || 0),
-            totalRemboursementsJour: repData.synthese.totalRemboursementsJour || 0,
-            remboursement: 0,
-            margeBruteJour: repData.synthese.margeBruteJour || 0,
-            totalCreances: repData.synthese.totalCreances || 0,
-            top5Produits: repData.top5Produits || [],
-            observations: repData.notes || 'Clôture de journée validée'
-          }
+          siteId: activeSiteId,
+          sectorId: currentSectorSlug || 'multi-secteurs',
+          sectorSlug: currentSectorSlug || 'multi-secteurs',
         })
-        const sentCount = res.recipients?.length || targetEmails.length
-        await refreshFonds()
-        setClotureSuccess(true)
-        setShowConfirmModal(false)
+        targetEmails = Array.from(new Set(actifs.map((d) => d.email.trim().toLowerCase()).filter(Boolean)))
+      } catch (_) {}
+
+      await refreshFonds()
+      setClotureSuccess(true)
+      setShowConfirmModal(false)
+
+      if (targetEmails.length === 0) {
         toast.success(
-          'Journée clôturée & Rapport envoyé !',
-          `Clôture validée avec succès. Rapport PDF transmis à ${sentCount} destinataire(s).`
+          'Journée clôturée !',
+          'Clôture validée avec succès. Aucun destinataire email actif configuré pour ce secteur.'
         )
-      } catch (e: any) {
-        console.error('[ClotureCaisse] Erreur envoi automatique rapport :', e)
-        await refreshFonds()
-        setClotureSuccess(true)
-        setShowConfirmModal(false)
-        toast.warning(
-          'Journée clôturée (Envoi email en attente)',
-          `Clôture enregistrée avec succès. L'envoi automatique a rencontré une anomalie (${e?.message || 'Erreur réseau'}). Le rapport PDF reste sécurisé et téléchargeable.`
+      } else {
+        toast.success(
+          'Journée clôturée !',
+          `Clôture validée. Envoi du rapport PDF en arrière-plan vers ${targetEmails.length} destinataire(s)...`
         )
+        void (async () => {
+          try {
+            const { blob } = genererRapportCaissePDF(repData, { save: false })
+            const pdfBase64 = await blobToBase64(blob)
+            const res = await envoyerRapportCaisseMail({
+              companyId,
+              secteurId: currentSectorSlug || 'multi-secteurs',
+              sectorSlug: currentSectorSlug || 'multi-secteurs',
+              siteId: activeSiteId,
+              date: dateCloture,
+              pdfBase64,
+              emails: targetEmails,
+              metadata: {
+                secteurNom: currentSectorSlug ? `Secteur ${currentSectorSlug.toUpperCase()}` : 'Synthèse Multi-Secteurs',
+                entreprise: user?.user_metadata?.company_name || 'GESTIO 229',
+                caisseReference: 'Consolidation Caisses',
+                caissiere: user?.user_metadata?.full_name || user?.email || 'Gestionnaire Caisse',
+                fermePar: user?.user_metadata?.full_name || user?.email || 'Gestionnaire Caisse',
+                nomCaissier: user?.user_metadata?.full_name || user?.email || 'Gestionnaire Caisse',
+                operateur: user?.user_metadata?.full_name || user?.email || 'Gestionnaire Caisse',
+                totalReel: totalSolde,
+                caDuJour: repData.synthese.caDuJour,
+                especesDuJour: repData.synthese.especesDuJour,
+                momoDuJour: repData.synthese.momoDuJour,
+                fondInitialEspeces: repData.synthese.fondInitialEspeces || 0,
+                encaissementsEspeces: repData.synthese.encaissementsEspeces || 0,
+                depensesEspeces: repData.synthese.depensesEspeces || 0,
+                depensesMomo: repData.synthese.depensesMomo || 0,
+                fondTheoriqueEspeces: repData.synthese.fondTheoriqueEspeces || 0,
+                fondReelEspeces: repData.synthese.fondReelEspeces || 0,
+                ecartEspeces: repData.synthese.ecartEspeces || 0,
+                totalDepensesJour: (repData.synthese.depensesEspeces || 0) + (repData.synthese.depensesMomo || 0),
+                totalRemboursementsJour: repData.synthese.totalRemboursementsJour || 0,
+                remboursement: 0,
+                margeBruteJour: repData.synthese.margeBruteJour || 0,
+                totalCreances: repData.synthese.totalCreances || 0,
+                top5Produits: repData.top5Produits || [],
+                observations: repData.notes || 'Clôture de journée validée'
+              }
+            })
+            const sentCount = res.recipients?.length || targetEmails.length
+            toast.success('Rapport envoyé par email !', `Rapport PDF transmis à ${sentCount} destinataire(s).`)
+          } catch (e: any) {
+            console.warn('[ClotureCaisse] Envoi asynchrone différé :', e)
+            toast.warning(
+              'Envoi email en file d\'attente',
+              `Clôture déjà enregistrée. L'envoi automatique a rencontré un incident (${e?.message || 'Timeout SMTP'}).`
+            )
+          }
+        })()
       }
     } catch (err: any) {
       toast.error('Erreur lors de la clôture', err.message)
@@ -485,25 +495,27 @@ export const ClotureCaisse: React.FC = () => {
       const { blob } = genererRapportCaissePDF(data, { save: false })
       const pdfBase64 = await blobToBase64(blob)
 
-      // Récupérer les adresses emails de destination enregistrées
+      // Récupérer uniquement les adresses emails actives du secteur courant
+      const activeSiteId = typeof window !== 'undefined'
+        ? (localStorage.getItem('gestio229_active_site_id') || localStorage.getItem('gestio229_active_activity_id') || undefined)
+        : undefined
       let destEmails: string[] = []
       try {
-        const actifs = await getDestinatairesActifs(companyId)
-        destEmails = actifs.map((d) => d.email.trim().toLowerCase()).filter(Boolean)
+        const actifs = await getDestinatairesActifs(companyId, {
+          companyId,
+          siteId: activeSiteId,
+          sectorId: currentSectorSlug || 'multi-secteurs',
+          sectorSlug: currentSectorSlug || 'multi-secteurs',
+        })
+        destEmails = Array.from(new Set(actifs.map((d) => d.email.trim().toLowerCase()).filter(Boolean)))
       } catch (_) {}
-
-      if (user?.email) destEmails.push(user.email.trim().toLowerCase())
-      try {
-        const { data: comp } = await supabase.from('companies').select('email').eq('id', companyId).maybeSingle()
-        if (comp?.email) destEmails.push(comp.email.trim().toLowerCase())
-      } catch (_) {}
-
-      destEmails = Array.from(new Set(destEmails.filter(Boolean)))
 
       const totalSoldeActuel = lignes.reduce((s, l) => s + (l.soldeActuel || 0), 0)
       const res = await envoyerRapportCaisseMail({
         companyId,
         secteurId: currentSectorSlug || 'multi-secteurs',
+        sectorSlug: currentSectorSlug || 'multi-secteurs',
+        siteId: activeSiteId,
         date: dateCloture,
         pdfBase64,
         emails: destEmails,

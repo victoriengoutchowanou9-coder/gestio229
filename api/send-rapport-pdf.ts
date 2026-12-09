@@ -62,133 +62,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {})
-    const { testEmail } = body
-    const defaultRecipient = (process.env.SMTP_USER || process.env.SMTP_FROM_EMAIL || 'victoriengoutchowanou2024@gmail.com').trim()
-    const targetEmail = (testEmail || defaultRecipient).trim()
-
-    if (!targetEmail || !targetEmail.includes('@')) {
-      return res.status(400).json({
-        success: false,
-        error: 'Adresse email de test invalide. Veuillez renseigner un email valide (ex: direction@gestio229.com).',
-      })
-    }
-
-    const nowStr = new Date().toLocaleString('fr-BJ', {
-      day: '2-digit',
-      month: '2-digit',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    })
-
-    const html = `
-<!DOCTYPE html>
-<html lang="fr">
-<head><meta charset="utf-8" /></head>
-<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #064e3b; margin: 0; padding: 32px 16px; color: #ffffff;">
-  <div style="max-width: 580px; margin: 0 auto; background: #ffffff; border-radius: 20px; overflow: hidden; color: #1e293b; box-shadow: 0 16px 36px rgba(0,0,0,0.4);">
-    <div style="background: linear-gradient(135deg, #059669 0%, #064e3b 100%); color: #ffffff; padding: 30px; text-align: center;">
-      <h1 style="margin: 0; font-size: 24px; font-weight: 900;">GESTIO 229 • Transmission Réussie</h1>
-      <p style="margin: 6px 0 0; font-size: 13px; color: #d1fae5;">Service d'acheminement des rapports de caisse</p>
-    </div>
-    <div style="padding: 28px; font-size: 14px; line-height: 1.6;">
-      <p style="font-size: 15px; margin-top: 0;">Bonjour,</p>
-      <p>Ce message confirme que votre canal d'envoi d'emails transactionnels est <strong>actif et opérationnel</strong>.</p>
-      <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px; margin: 20px 0;">
-        <p style="margin: 4px 0;"><strong>Canal :</strong> ${providerInfo.label}</p>
-        <p style="margin: 4px 0;"><strong>Destinataire :</strong> ${targetEmail}</p>
-        <p style="margin: 4px 0;"><strong>Date &amp; Heure :</strong> ${nowStr}</p>
-      </div>
-      <p style="color: #059669; font-weight: 700;">✅ Lors de chaque fermeture de caisse, le rapport PDF officiel sera transmis automatiquement à vos destinataires enregistrés.</p>
-    </div>
-    <div style="background: #f1f5f9; padding: 14px; text-align: center; font-size: 12px; color: #64748b;">
-      GESTIO 229 ERP • STANDARD DU BÉNIN • <a href="https://www.gestio229.com" style="color: #059669; font-weight: bold;">www.gestio229.com</a>
-    </div>
-  </div>
-</body>
-</html>
-    `.trim()
-
-    const text = `Test de connexion email GESTIO 229 réussi à ${nowStr} pour ${targetEmail}. Canal: ${providerInfo.label}`
-
-    try {
-      const sendResult = await sendTrackedEmail({
-        to: targetEmail,
-        subject: `🧪 Test de Connexion Email — GESTIO 229 (${nowStr})`,
-        html,
-        text,
-        emailType: 'test_email',
-        metadata: { isTest: true, triggered_at: nowStr, channel: providerInfo.label },
-      })
-
-      if (sendResult.success) {
-        return res.status(200).json({
-          success: true,
-          message: `Email de test transmis avec succès à ${targetEmail} via ${sendResult.providerLabel} !`,
-          provider: sendResult.provider,
-          providerLabel: sendResult.providerLabel,
-          messageId: sendResult.messageId,
-          targetEmail,
-        })
-      } else {
-        return res.status(200).json({
-          success: false,
-          error: sendResult.error || 'Échec de la transmission du message.',
-          diagnostic: sendResult.diagnostic,
-          providerLabel: sendResult.providerLabel,
-        })
-      }
-    } catch (err: any) {
-      console.error('[test-email] Erreur transmission :', err)
-      const diag = diagnoseEmailError(err)
-      return res.status(200).json({
-        success: false,
-        error: err?.message || 'Erreur lors de la transmission du message.',
-        diagnostic: diag.diagnostic,
-        code: diag.code,
-        providerLabel: getActiveEmailProviderInfo().label,
-      })
-    }
-  }
-
-  // ── ROUTE CRON RAPPORT CAISSE ──────────────────────────────────────────────
-  if (isCronRoute) {
-    if (req.query?.trigger !== 'cloture_validee') {
-      return res.status(200).json({
-        success: true,
-        disabled: true,
-        message: 'Envoi automatique programmé désactivé. Le rapport de caisse est envoyé lors de la clôture réelle.',
-      })
-    }
-  }
-
-
-  // Support GET pour diagnostic
-  if (req.method === 'GET') {
-    const providerInfo = getActiveEmailProviderInfo()
-    return res.status(200).json({
-      success: true,
-      service: 'send-rapport-pdf',
-      provider: providerInfo.provider,
-      label: providerInfo.label,
-      details: providerInfo.details,
-      isHttps: providerInfo.isHttps,
-      hasCredentials: providerInfo.provider !== 'unconfigured',
-    })
-  }
-
-  if (req.method !== 'POST') {
-    return res.status(405).json({ success: false, error: 'Méthode non autorisée. Utilisez POST.' })
-  }
-
-  const supabase = getSupabaseClient()
-
-  try {
-    const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {})
     const {
       companyId,
       secteurId,
+      sectorSlug: rawSectorSlug,
+      siteId: rawSiteId,
       caisseId,
       date,
       heure,
@@ -197,9 +75,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       metadata = {},
     } = body
 
-    // 1. Protection Anti-Doublons & Idempotence stricte
+    const cleanSectorSlug = String(rawSectorSlug || secteurId || metadata?.sectorSlug || '')
+      .toLowerCase()
+      .trim()
+      .replace(/^sec-/, '')
+    const cleanSectorId = String(secteurId || cleanSectorSlug || '').trim()
+    const cleanSiteId = String(rawSiteId || metadata?.siteId || '').trim()
+
+    if (!companyId || !cleanSectorSlug) {
+      return res.status(400).json({
+        success: false,
+        error: "Identification entreprise (companyId) et secteur (secteurId) obligatoire pour l'envoi sécurisé du rapport.",
+      })
+    }
+
+    // 1. Protection Anti-Doublons & Idempotence stricte par (companyId, siteId, sectorSlug)
     purgeRecentDispatches()
-    const idempotencyKey = String(body.clotureId || metadata.clotureId || `${companyId}_${secteurId}_${date}_${metadata.caDuJour}_${metadata.fondActuel}`)
+    const idempotencyKey = String(body.clotureId || metadata.clotureId || `${companyId}_${cleanSiteId}_${cleanSectorSlug}_${date}_${metadata.caDuJour}_${metadata.fondActuel}`)
     if (recentDispatches.has(idempotencyKey)) {
       const cached = recentDispatches.get(idempotencyKey)!
       console.log(`[send-rapport-pdf] Requête idempotente détectée pour ${idempotencyKey}, retour confirmation sans réexpédition.`)
@@ -212,77 +104,89 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       })
     }
 
-    // 2. Récupération consolidée de TOUS les destinataires actifs
+    // 2. VÉRIFICATION SERVEUR STRICTE : Charger uniquement les destinataires actifs de (company_id, site_id, sector_id)
+    const authorizedEmails = new Set<string>()
+    const rejectedEmails: string[] = []
     const targetEmails: string[] = []
     const seenEmails = new Set<string>()
 
-    // Priorité 1 : Destinataires fournis directement par le client de caisse
-    if (Array.isArray(customEmails)) {
-      customEmails.forEach((raw) => {
-        const em = (raw || '').trim().toLowerCase()
-        if (em && em.includes('@') && !seenEmails.has(em)) {
-          seenEmails.add(em)
-          targetEmails.push(em)
-        }
-      })
-    }
-
-    // Priorité 2 : Destinataires actifs configurés dans parametres_destinataires (BDD)
     try {
-      let q = supabase
+      const { data: dbDest, error: dbErr } = await supabase
         .from('parametres_destinataires')
-        .select('email, nom, actif, company_id')
-        .eq('actif', true)
-
-      if (companyId) {
-        q = q.eq('company_id', companyId)
-      }
-
-      const { data: dbDest, error: dbErr } = await q
+        .select('id, email, nom, actif, is_active, company_id, site_id, sector_id, sector_slug')
+        .eq('company_id', companyId)
+        .limit(100)
 
       if (!dbErr && Array.isArray(dbDest)) {
-        dbDest.forEach((d) => {
-          const em = (d.email || '').trim().toLowerCase()
-          if (em && em.includes('@') && !seenEmails.has(em)) {
-            seenEmails.add(em)
-            targetEmails.push(em)
+        dbDest.forEach((d: any) => {
+          const isAct = (d.is_active ?? d.actif) !== false
+          if (!isAct || d.company_id !== companyId) return
+
+          const dSlug = String(d.sector_slug || d.sector_id || '').toLowerCase().trim().replace(/^sec-/, '')
+          const dSecId = String(d.sector_id || '').trim()
+          const matchesSector = Boolean(
+            (dSlug && dSlug === cleanSectorSlug) ||
+            (dSecId && cleanSectorId && dSecId === cleanSectorId)
+          )
+          if (!matchesSector) return
+
+          const dSite = String(d.site_id || '').trim()
+          if (dSite && cleanSiteId && dSite !== 'default' && cleanSiteId !== 'default' && dSite !== cleanSiteId) {
+            return
           }
+
+          const em = (d.email || '').trim().toLowerCase()
+          if (em && em.includes('@')) authorizedEmails.add(em)
         })
       }
     } catch (err) {
       console.warn('[send-rapport-pdf] Notice lecture parametres_destinataires :', err)
     }
 
-    // Fallback email officiel entreprise
-    if (targetEmails.length === 0 && companyId) {
-      try {
-        const { data: comp } = await supabase
-          .from('companies')
-          .select('email, name')
-          .eq('id', companyId)
-          .maybeSingle()
-
-        if (comp?.email) {
-          const em = comp.email.trim().toLowerCase()
+    // Filtrer les emails reçus du client : refuser tout destinataire n'appartenant pas à (company_id, site_id, sector_id)
+    if (Array.isArray(customEmails) && customEmails.length > 0) {
+      customEmails.forEach((raw) => {
+        const em = (raw || '').trim().toLowerCase()
+        if (!em || !em.includes('@')) return
+        if (authorizedEmails.has(em)) {
           if (!seenEmails.has(em)) {
             seenEmails.add(em)
             targetEmails.push(em)
           }
+        } else {
+          rejectedEmails.push(em)
         }
-      } catch (_) {}
+      })
+    } else {
+      authorizedEmails.forEach((em) => {
+        if (!seenEmails.has(em)) {
+          seenEmails.add(em)
+          targetEmails.push(em)
+        }
+      })
     }
 
-    // Fallback par défaut expéditeur
-    if (targetEmails.length === 0) {
-      const fallbackEmail = (process.env.SMTP_FROM_EMAIL || process.env.SMTP_USER || 'victoriengoutchowanou2024@gmail.com').trim()
-      if (fallbackEmail) targetEmails.push(fallbackEmail)
+    if (rejectedEmails.length > 0) {
+      console.warn(`[send-rapport-pdf] Destinataires refusés (hors périmètre ${companyId}/${cleanSiteId}/${cleanSectorSlug}) :`, rejectedEmails)
+      try {
+        await supabase.from('audit_logs').insert({
+          company_id: companyId,
+          sector_slug: cleanSectorSlug,
+          action: 'REJECTED_CROSS_SECTOR_RECIPIENT',
+          entity_name: 'parametres_destinataires',
+          details: JSON.stringify({ companyId, siteId: cleanSiteId || null, sectorSlug: cleanSectorSlug, rejectedEmails }),
+        })
+      } catch (_) {}
     }
 
     if (targetEmails.length === 0) {
       return res.status(200).json({
         success: false,
-        error: 'Aucun destinataire configuré pour recevoir le rapport de caisse.',
-        diagnostic: 'Veuillez enregistrer au moins une adresse email active dans "Destinataires du Rapport de Caisse".',
+        error: rejectedEmails.length > 0
+          ? 'Envoi bloqué : aucun destinataire autorisé pour ce secteur et ce site.'
+          : `Aucun destinataire actif configuré pour le secteur ${cleanSectorSlug.toUpperCase()}.`,
+        diagnostic: 'Veuillez enregistrer au moins une adresse email active dans "Destinataires du Rapport de Caisse" pour ce secteur précis.',
+        rejectedEmails,
       })
     }
 
@@ -968,7 +872,10 @@ Plateforme GESTIO 229 ERP • www.gestio229.com
       attachments,
       metadata: {
         companyId,
-        secteurId,
+        siteId: cleanSiteId || undefined,
+        sectorId: cleanSectorId,
+        sectorSlug: cleanSectorSlug,
+        secteurId: cleanSectorSlug,
         caisseId,
         dateFormatted,
         heureFormatted,
@@ -995,6 +902,33 @@ Plateforme GESTIO 229 ERP • www.gestio229.com
         recipients: sendResult.recipients || targetEmails,
         messageId: sendResult.messageId,
         provider: sendResult.provider,
+        providerLabel: sendResult.providerLabel,
+      })
+    } else {
+      try {
+        await supabase.from('email_dispatch_queue').insert({
+          company_id: companyId,
+          site_id: cleanSiteId || null,
+          sector_id: cleanSectorId,
+          sector_slug: cleanSectorSlug,
+          caisse_id: caisseId || null,
+          cloture_id: idempotencyKey,
+          recipients: targetEmails,
+          subject,
+          status: 'pending',
+          attempts: 1,
+          last_error: sendResult.error || 'SMTP temporairement indisponible',
+          next_retry_at: new Date(Date.now() + 60000).toISOString(),
+          payload: { dateFormatted, heureFormatted, ca, espece, momo, soldePhysique, secteur },
+        })
+      } catch (_) {}
+
+      return res.status(200).json({
+        success: false,
+        queued: true,
+        error: sendResult.error || "Erreur lors de l'envoi du rapport de caisse.",
+        diagnostic: sendResult.diagnostic || 'Envoi placé en file de reprise automatique.',
+        recipients: targetEmails,
         providerLabel: sendResult.providerLabel,
       })
     } else {

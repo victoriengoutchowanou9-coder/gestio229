@@ -80,32 +80,45 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     orange_money: 0,
   })
 
-  // Synchronisation secteur BDD
+  const initCacheRef = React.useRef<Record<string, { ts: number; sec: any; caisse: any }>>({})
+  const fondsCacheRef = React.useRef<Record<string, { ts: number; data: Record<string, number> }>>({})
+
+  // Synchronisation secteur BDD (avec cache court 30s pour éviter des requêtes répétitives)
   useEffect(() => {
     if (!activeCompanyId) return
+
+    const scopeKey = `${activeCompanyId}:${activeSlug}`
+    const cachedInit = initCacheRef.current[scopeKey]
+    if (cachedInit && Date.now() - cachedInit.ts < 30000) {
+      if (cachedInit.sec) setSecteurActif(cachedInit.sec)
+      if (cachedInit.caisse) setCaisseActive(cachedInit.caisse)
+      return
+    }
 
     let isMounted = true
     const initSectorAndCaisse = async () => {
       try {
         const nom = meta?.name || meta?.label || (activeSlug.charAt(0).toUpperCase() + activeSlug.slice(1))
-        const secRecord = await getOrCreateSecteurBDD(activeCompanyId, activeSlug, nom)
-        if (isMounted && secRecord) {
-          setSecteurActif({
-            id: secRecord.id,
-            nom: secRecord.nom,
-            slug: secRecord.slug,
-          })
+        const [secRecord, sectorCaisse] = await Promise.all([
+          getOrCreateSecteurBDD(activeCompanyId, activeSlug, nom),
+          getOrCreateSectorCaisse(activeCompanyId, activeSlug),
+        ])
+        let resolvedSec: any = null
+        let resolvedCaisse: any = null
+        if (secRecord) {
+          resolvedSec = { id: secRecord.id, nom: secRecord.nom, slug: secRecord.slug }
+          if (isMounted) setSecteurActif(resolvedSec)
         }
-
-        const sectorCaisse = await getOrCreateSectorCaisse(activeCompanyId, activeSlug)
-        if (isMounted && sectorCaisse) {
-          setCaisseActive({
+        if (sectorCaisse) {
+          resolvedCaisse = {
             id: sectorCaisse.id,
             nom: sectorCaisse.nom || `Caisse ${activeSlug.toUpperCase()}`,
             code: sectorCaisse.code,
             solde_actuel: Number(sectorCaisse.solde_actuel) || 0,
-          })
+          }
+          if (isMounted) setCaisseActive(resolvedCaisse)
         }
+        initCacheRef.current[scopeKey] = { ts: Date.now(), sec: resolvedSec, caisse: resolvedCaisse }
       } catch (err) {
         console.warn('[AppContext] Synchronisation secteur/caisse notice:', err)
       }
@@ -116,8 +129,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [activeCompanyId, activeSlug, meta?.name, meta?.label])
 
   // Synchronisation des fonds actuels
-  const refreshFonds = useCallback(async () => {
+  const refreshFonds = useCallback(async (forceRefresh = true) => {
     if (!activeCompanyId || !secteurActif.id) return
+    const fKey = `${activeCompanyId}:${secteurActif.id}:${caisseActive.id}`
+    const cached = fondsCacheRef.current[fKey]
+    if (!forceRefresh && cached && Date.now() - cached.ts < 25000) {
+      setFondsActuels(cached.data)
+      return
+    }
 
     const modes = ['espece', 'mtn_momo', 'moov', 'banque', 'orange_money']
     const newFonds: Record<string, number> = {}
@@ -129,11 +148,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       })
     )
 
+    fondsCacheRef.current[fKey] = { ts: Date.now(), data: newFonds }
     setFondsActuels(newFonds)
   }, [activeCompanyId, secteurActif.id, caisseActive.id])
 
   useEffect(() => {
-    refreshFonds()
+    refreshFonds(false)
   }, [refreshFonds])
 
   const value = useMemo(

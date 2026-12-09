@@ -111,6 +111,8 @@ export const StocksPage: React.FC<StocksPageProps> = ({
   const [search, setSearch] = useState('')
   const [filterCategory, setFilterCategory] = useState<string>('ALL')
   const [filterStatus, setFilterStatus] = useState<'ALL' | 'IN_STOCK' | 'ALERT' | 'OUT_OF_STOCK'>('ALL')
+  const [currentPage, setCurrentPage] = useState(1)
+  const STOCK_PAGE_SIZE = 50
 
   // Catégories uniques pour les filtres
   const availableCategories = useMemo(() => {
@@ -237,9 +239,10 @@ export const StocksPage: React.FC<StocksPageProps> = ({
     setLoading(true)
     try {
       const { data, error } = await supabaseTenant('products')
-        .select('*, category:product_categories(id, name)')
+        .select('id, code, name, unit, ucd, uv, coef, cost_price, selling_price, stock_magasin, stock_vente, min_stock_alert, batch_pricing, sector_slug, sector_meta, restaurant_circuit, is_matiere_premiere, is_active, category_id, category:product_categories(id, name)')
         .neq('is_active', false)
         .order('name')
+        .limit(500)
 
       if (error) throw error
 
@@ -293,10 +296,11 @@ export const StocksPage: React.FC<StocksPageProps> = ({
     loadData()
   }, [loadData])
 
-  // Synchronisation temps réel avec Supabase
+  // Synchronisation temps réel avec Supabase (débouncée 1500ms pour éviter les rafales de rechargements)
   useEffect(() => {
     if (!company?.id) return
 
+    let realtimeTimer: any = null
     const channel = supabase
       .channel(`products-stocks-${company.id}`)
       .on(
@@ -308,26 +312,31 @@ export const StocksPage: React.FC<StocksPageProps> = ({
           filter: `company_id=eq.${company.id}`
         },
         () => {
-          loadData()
+          if (realtimeTimer) clearTimeout(realtimeTimer)
+          realtimeTimer = setTimeout(() => {
+            loadData()
+          }, 1500)
         }
       )
       .subscribe()
 
     return () => {
+      if (realtimeTimer) clearTimeout(realtimeTimer)
       supabase.removeChannel(channel)
     }
   }, [company?.id, loadData])
 
-  // Charger l'historique des inventaires depuis Supabase
+  // Charger l'historique des inventaires depuis Supabase (limité à 50 derniers)
   useEffect(() => {
     if (!company?.id) return
     const fetchHistory = async () => {
       try {
         const { data: sessions } = await supabase
           .from('inventory_sessions')
-          .select('*')
+          .select('id, created_at, validated_at, inventory_number, total_discrepancy_value, notes')
           .eq('company_id', company.id)
           .order('created_at', { ascending: false })
+          .limit(50)
 
         if (sessions && sessions.length > 0) {
           const mapped: InventoryHistoryRecord[] = sessions.map((s: any) => {
@@ -406,10 +415,11 @@ export const StocksPage: React.FC<StocksPageProps> = ({
 
       const { data: sales } = await supabase
         .from('sales_orders')
-        .select('*, items:sales_order_items(*)')
+        .select('id, notes, items:sales_order_items(product_id, quantity)')
         .eq('company_id', company.id)
         .gte('created_at', startIso)
         .lte('created_at', endIso)
+        .limit(500)
 
       const salesMap: Record<string, number> = {}
       if (sales) {
@@ -939,29 +949,42 @@ export const StocksPage: React.FC<StocksPageProps> = ({
     totalStockValVente
   } = stockValuation
 
-  const filteredProducts = displayedProducts.filter((p) => {
+  const filteredProducts = useMemo(() => {
     const s = search.toLowerCase().trim()
-    const catName = String(p.category?.name || p.sector_meta?.category || (p as any).category_name || (typeof (p as any).category === 'string' ? (p as any).category : '')).trim()
-    const matchesSearch =
-      !s ||
-      p.name.toLowerCase().includes(s) ||
-      p.code.toLowerCase().includes(s) ||
-      catName.toLowerCase().includes(s)
+    return displayedProducts.filter((p) => {
+      const catName = String(p.category?.name || p.sector_meta?.category || (p as any).category_name || (typeof (p as any).category === 'string' ? (p as any).category : '')).trim()
+      const matchesSearch =
+        !s ||
+        p.name.toLowerCase().includes(s) ||
+        p.code.toLowerCase().includes(s) ||
+        catName.toLowerCase().includes(s)
 
-    const matchesCat = filterCategory === 'ALL' || catName === filterCategory
+      const matchesCat = filterCategory === 'ALL' || catName === filterCategory
 
-    const details = getProductValuationDetails(p)
-    let matchesStatus = true
-    if (filterStatus === 'OUT_OF_STOCK') {
-      matchesStatus = details.stockTotalUv <= 0
-    } else if (filterStatus === 'ALERT') {
-      matchesStatus = details.stockTotalUv > 0 && details.stockTotalUv <= (p.min_stock_alert || 5)
-    } else if (filterStatus === 'IN_STOCK') {
-      matchesStatus = details.stockTotalUv > (p.min_stock_alert || 5)
-    }
+      const details = getProductValuationDetails(p)
+      let matchesStatus = true
+      if (filterStatus === 'OUT_OF_STOCK') {
+        matchesStatus = details.stockTotalUv <= 0
+      } else if (filterStatus === 'ALERT') {
+        matchesStatus = details.stockTotalUv > 0 && details.stockTotalUv <= (p.min_stock_alert || 5)
+      } else if (filterStatus === 'IN_STOCK') {
+        matchesStatus = details.stockTotalUv > (p.min_stock_alert || 5)
+      }
 
-    return matchesSearch && matchesCat && matchesStatus
-  })
+      return matchesSearch && matchesCat && matchesStatus
+    })
+  }, [displayedProducts, search, filterCategory, filterStatus])
+
+  useEffect(() => {
+    setCurrentPage(1)
+  }, [search, filterCategory, filterStatus, circuitStock])
+
+  const totalPages = Math.max(1, Math.ceil(filteredProducts.length / STOCK_PAGE_SIZE))
+  const safeCurrentPage = Math.min(currentPage, totalPages)
+  const paginatedProducts = useMemo(() => {
+    const start = (safeCurrentPage - 1) * STOCK_PAGE_SIZE
+    return filteredProducts.slice(start, start + STOCK_PAGE_SIZE)
+  }, [filteredProducts, safeCurrentPage, STOCK_PAGE_SIZE])
 
   return (
     <div className="space-y-4">
@@ -1267,14 +1290,22 @@ export const StocksPage: React.FC<StocksPageProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 font-mono">
-                {filteredProducts.length === 0 ? (
+                {loading && products.length === 0 ? (
+                  Array.from({ length: 6 }).map((_, idx) => (
+                    <tr key={`skel-${idx}`} className="animate-pulse">
+                      <td colSpan={11} className="p-3">
+                        <div className="h-5 bg-slate-100 rounded-lg w-full" />
+                      </td>
+                    </tr>
+                  ))
+                ) : paginatedProducts.length === 0 ? (
                   <tr>
                     <td colSpan={11} className="p-8 text-center text-slate-400 font-sans">
-                      {loading ? 'Chargement...' : 'Aucun produit ou matière trouvé dans cette entreprise.'}
+                      Aucun produit ou matière trouvé dans cette entreprise.
                     </td>
                   </tr>
                 ) : (
-                  filteredProducts.map((p) => {
+                  paginatedProducts.map((p) => {
                     const details = getProductValuationDetails(p)
                     const catName = p.category?.name || p.sector_meta?.category || ''
 
@@ -1357,6 +1388,32 @@ export const StocksPage: React.FC<StocksPageProps> = ({
               </tbody>
             </table>
           </div>
+
+          {filteredProducts.length > STOCK_PAGE_SIZE && (
+            <div className="flex items-center justify-between pt-3 border-t border-slate-100 text-xs text-slate-600">
+              <span>
+                Affichage {(safeCurrentPage - 1) * STOCK_PAGE_SIZE + 1}–{Math.min(safeCurrentPage * STOCK_PAGE_SIZE, filteredProducts.length)} sur {filteredProducts.length} articles (Page {safeCurrentPage}/{totalPages})
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={safeCurrentPage <= 1}
+                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                  className="px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 font-semibold disabled:opacity-40 cursor-pointer"
+                >
+                  Précédent
+                </button>
+                <button
+                  type="button"
+                  disabled={safeCurrentPage >= totalPages}
+                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                  className="px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 font-semibold disabled:opacity-40 cursor-pointer"
+                >
+                  Suivant
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -2287,8 +2344,9 @@ export const StocksPage: React.FC<StocksPageProps> = ({
               },
               ...prev.filter(p => p.id !== savedProduct.id)
             ])
+          } else {
+            loadData()
           }
-          loadData()
         }}
       />
       <StockSheetModal

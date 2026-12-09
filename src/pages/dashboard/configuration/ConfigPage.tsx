@@ -937,18 +937,27 @@ export const ConfigPage: React.FC = () => {
         if (form.closure_email_3) localStorage.setItem(`gestio229_closure_email_3_${company.id}`, form.closure_email_3)
       }
 
-      // Synchroniser avec parametres_destinataires
+      // Synchroniser avec parametres_destinataires dans le périmètre strict du secteur courant (parallèle)
       const emails = [
         { email: form.closure_email_1, nom: 'Direction Générale' },
         { email: form.closure_email_2, nom: 'Gérant de Boutique' },
         { email: form.closure_email_3, nom: 'Comptabilité' },
       ].filter((x) => x.email && x.email.includes('@'))
 
-      for (const item of emails) {
-        try {
-          await ajouterDestinataireRapport(company.id, item.email, item.nom, true)
-        } catch (_) {}
+      const activeSiteId = typeof window !== 'undefined'
+        ? (localStorage.getItem('gestio229_active_site_id') || localStorage.getItem('gestio229_active_activity_id') || undefined)
+        : undefined
+      const recipientScope = {
+        companyId: company.id,
+        siteId: activeSiteId,
+        sectorId: currentSectorSlug || 'boutique',
+        sectorSlug: currentSectorSlug || 'boutique',
+        sectorName: sectorMeta?.name,
       }
+
+      await Promise.allSettled(
+        emails.map((item) => ajouterDestinataireRapport(company.id, item.email, item.nom, true, recipientScope))
+      )
 
       const existingSalesMeta = (company as any)?.sales_circuit_mode_by_sector && typeof (company as any).sales_circuit_mode_by_sector === 'object'
         ? { ...(company as any).sales_circuit_mode_by_sector }

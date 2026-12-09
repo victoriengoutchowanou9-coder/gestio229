@@ -151,48 +151,51 @@ export const FournisseursPage: React.FC = () => {
     if (!companyId) return
     setLoading(true)
     try {
-      const [{ data: sData, error: sErr }, { data: poData, error: poErr }] = await Promise.all([
+      const [{ data: sData, error: sErr }, { data: poData, error: poErr }, bcRes] = await Promise.all([
         supabaseTenant('suppliers')
-          .select('*')
-          .order('company_name'),
+          .select('id, company_id, code, company_name, name, contact_person, ifu_number, phone, email, address, city, country, current_payable, current_debt, payment_terms_days, is_active, sector_slug, notes, created_at, updated_at')
+          .order('company_name')
+          .limit(250),
         supabaseTenant('purchase_orders')
           .select('*')
           .order('created_at', { ascending: false })
+          .limit(200),
+        Promise.resolve(
+          supabaseTenant('bons_commande')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(200)
+        ).catch((errBc) => {
+          console.warn('[FournisseursPage] Notice fetch bons_commande:', errBc)
+          return { data: null }
+        })
       ])
 
       if (sErr) throw sErr
 
       let allPo = (poData && !poErr) ? [...poData] : []
-
-      // Chargement complémentaire depuis bons_commande si disponible
-      try {
-        const { data: bcList } = await supabaseTenant('bons_commande')
-          .select('*')
-          .order('created_at', { ascending: false })
-        if (bcList && bcList.length > 0) {
-          const existingRefs = new Set(allPo.map((p: any) => p.order_number || p.reference))
-          bcList.forEach((bc: any) => {
-            const ref = bc.reference || bc.numero_bc
-            if (!existingRefs.has(ref)) {
-              allPo.push({
-                id: bc.id,
-                order_number: ref,
-                reference: ref,
-                created_at: bc.created_at || bc.date_commande,
-                supplier_id: bc.fournisseur_id,
-                supplier_name: bc.fournisseur_nom,
-                total_amount: bc.total_ttc,
-                status: bc.statut,
-                notes: bc.notes,
-                sector_slug: bc.sector_slug,
-                circuit: bc.circuit
-              })
-              existingRefs.add(ref)
-            }
-          })
-        }
-      } catch (errBc) {
-        console.warn('[FournisseursPage] Notice fetch bons_commande:', errBc)
+      const bcList = (bcRes as any)?.data
+      if (bcList && bcList.length > 0) {
+        const existingRefs = new Set(allPo.map((p: any) => p.order_number || p.reference))
+        bcList.forEach((bc: any) => {
+          const ref = bc.reference || bc.numero_bc
+          if (!existingRefs.has(ref)) {
+            allPo.push({
+              id: bc.id,
+              order_number: ref,
+              reference: ref,
+              created_at: bc.created_at || bc.date_commande,
+              supplier_id: bc.fournisseur_id,
+              supplier_name: bc.fournisseur_nom,
+              total_amount: bc.total_ttc,
+              status: bc.statut,
+              notes: bc.notes,
+              sector_slug: bc.sector_slug,
+              circuit: bc.circuit
+            })
+            existingRefs.add(ref)
+          }
+        })
       }
 
       // Isolation stricte par sous-logiciel : filtrer par secteur
@@ -614,7 +617,6 @@ export const FournisseursPage: React.FC = () => {
     }
     setSuppliers((prev) => [mapped, ...prev.filter(s => s.id !== mapped.id)])
     setActiveTab('fournisseurs')
-    loadData()
   }
 
   const [isProcessingDebt, setIsProcessingDebt] = useState(false)

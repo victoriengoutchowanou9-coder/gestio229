@@ -12,7 +12,15 @@ serve(async (req) => {
   }
 
   try {
-    const { company_id, secteur_id, caisse_id, date, pdfBase64, emails, metadata } = await req.json()
+    const { company_id, site_id, secteur_id, sector_slug, caisse_id, date, pdfBase64, emails, metadata } = await req.json()
+    const cleanSector = String(sector_slug || secteur_id || '').toLowerCase().trim().replace(/^sec-/, '')
+
+    if (!company_id || !cleanSector) {
+      return new Response(
+        JSON.stringify({ error: 'company_id et secteur_id/sector_slug requis pour isolation stricte.' }),
+        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      )
+    }
 
     const rawSbUrl = Deno.env.get('SUPABASE_URL') || ''
     const supabaseUrl = (rawSbUrl && rawSbUrl.startsWith('http') && !rawSbUrl.includes('@'))
@@ -23,16 +31,25 @@ serve(async (req) => {
 
     const supabase = createClient(supabaseUrl, supabaseServiceKey)
 
-    // Récupérer les destinataires si non passés
-    let destinataires: string[] = emails || []
-    if (!destinataires || destinataires.length === 0) {
-      const { data: comp } = await supabase
-        .from('companies')
-        .select('email')
-        .eq('id', company_id)
-        .maybeSingle()
-      if (comp?.email) destinataires = [comp.email]
-    }
+    // Vérification serveur stricte des destinataires autorisés pour (company_id, site_id, sector_slug)
+    const { data: scopedRows } = await supabase
+      .from('parametres_destinataires')
+      .select('email, company_id, site_id, sector_id, sector_slug, actif, is_active')
+      .eq('company_id', company_id)
+      .limit(100)
+
+    const authorizedSet = new Set<string>()
+    ;(scopedRows || []).forEach((r: any) => {
+      if ((r.is_active ?? r.actif) === false) return
+      const rSec = String(r.sector_slug || r.sector_id || '').toLowerCase().trim().replace(/^sec-/, '')
+      if (rSec !== cleanSector) return
+      if (r.site_id && site_id && r.site_id !== 'default' && site_id !== 'default' && r.site_id !== site_id) return
+      if (r.email) authorizedSet.add(String(r.email).trim().toLowerCase())
+    })
+
+    let destinataires: string[] = Array.isArray(emails) && emails.length > 0
+      ? emails.map((e: string) => String(e).trim().toLowerCase()).filter((e: string) => authorizedSet.has(e))
+      : Array.from(authorizedSet)
 
     if (!destinataires || destinataires.length === 0) {
       return new Response(

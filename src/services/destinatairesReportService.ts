@@ -1,22 +1,39 @@
 // =============================================================================
 // GESTIO 229 SaaS — Service Gestion des Destinataires du Rapport de Caisse
-// Support BDD Supabase, Cache Local & Traçabilité Complète des Envois
+// Isolation stricte Multi-Entreprise, Multi-Site et Multi-Secteur + Cache Intelligent
 // =============================================================================
 
 import { supabase } from '../lib/supabase'
+import { canonicalSectorSlug, getActiveSectorSlug } from '../lib/sectorClient'
+
+export interface RecipientScope {
+  companyId?: string | null
+  siteId?: string | null
+  sectorId?: string | null
+  sectorSlug?: string | null
+  sectorName?: string | null
+}
 
 export interface DestinataireRapport {
   id: string
   company_id?: string | null
+  site_id?: string | null
+  sector_id?: string | null
+  sector_slug?: string | null
   email: string
   nom: string
   actif: boolean
+  is_active?: boolean
   created_at?: string
   updated_at?: string
 }
 
 export interface EmailDeliveryItem {
   id: string
+  company_id?: string | null
+  site_id?: string | null
+  sector_id?: string | null
+  sector_slug?: string | null
   recipient_email: string
   email_type: string
   status: 'envoye' | 'echec' | 'demande' | 'en_attente'
@@ -33,160 +50,355 @@ export interface ActiveProviderStatus {
   isHttps: boolean
 }
 
-const LOCAL_STORAGE_KEY_PREFIX = 'gestio_destinataires_rapport_'
+// Cache mémoire intelligent (TTL 60s) strictement cloisonné par (company_id, site_id, sector_id)
+const CACHE_TTL_MS = 60 * 1000
+const recipientsMemoryCache = new Map<string, { ts: number; data: DestinataireRapport[] }>()
 
 /**
- * Récupère le cache local de secours si Supabase n'a pas encore la table créée
+ * Résout de manière canonique et stricte le contexte (company_id, site_id, sector_id, sector_slug)
  */
-function getLocalFallback(companyId: string): DestinataireRapport[] {
+export function resolveActiveRecipientScope(
+  companyId: string,
+  scope?: RecipientScope
+): {
+  companyId: string
+  siteId: string
+  sectorId: string
+  sectorSlug: string
+  sectorName: string
+  cacheKey: string
+} {
+  let rawSlug = scope?.sectorSlug || scope?.sectorId || ''
+  let rawSiteId = scope?.siteId || ''
+  let rawSectorId = scope?.sectorId || ''
+  let rawSectorName = scope?.sectorName || ''
+
+  if (typeof window !== 'undefined' && window.localStorage) {
+    if (!rawSlug) {
+      rawSlug =
+        getActiveSectorSlug() ||
+        localStorage.getItem('gestio229_active_sector') ||
+        localStorage.getItem('secteur_actif_slug') ||
+        ''
+    }
+    if (!rawSiteId) {
+      rawSiteId =
+        localStorage.getItem('gestio229_active_site_id') ||
+        localStorage.getItem('gestio229_active_activity_id') ||
+        'default'
+    }
+    if (!rawSectorId) {
+      rawSectorId =
+        localStorage.getItem('secteur_actif_id') ||
+        localStorage.getItem('gestio229_active_activity_id') ||
+        rawSlug
+    }
+    if (!rawSectorName) {
+      rawSectorName =
+        localStorage.getItem('gestio229_active_activity_name') ||
+        localStorage.getItem('secteur_actif_nom') ||
+        ''
+    }
+  }
+
+  const cleanSlug = canonicalSectorSlug(rawSlug) || String(rawSlug || 'boutique').toLowerCase().trim().replace(/^sec-/, '') || 'boutique'
+  const cleanSiteId = String(rawSiteId || 'default').trim() || 'default'
+  const cleanSectorId = String(rawSectorId || cleanSlug).trim() || cleanSlug
+  const cacheKey = `destinataires_${companyId}_${cleanSiteId}_${cleanSlug}`
+
+  return {
+    companyId,
+    siteId: cleanSiteId,
+    sectorId: cleanSectorId,
+    sectorSlug: cleanSlug,
+    sectorName: rawSectorName || cleanSlug.toUpperCase(),
+    cacheKey,
+  }
+}
+
+function getScopedStorageKey(companyId: string, siteId: string, sectorKey: string): string {
+  return `destinataires_${companyId}_${siteId}_${sectorKey}`
+}
+
+function getScopedLocalCache(companyId: string, siteId: string, sectorKey: string): DestinataireRapport[] {
   try {
-    const raw = localStorage.getItem(`${LOCAL_STORAGE_KEY_PREFIX}${companyId}`)
-    return raw ? JSON.parse(raw) : []
+    if (typeof window === 'undefined' || !window.localStorage) return []
+    const raw = localStorage.getItem(getScopedStorageKey(companyId, siteId, sectorKey))
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter((d) => matchesRecipientScope(d, companyId, siteId, sectorKey))
   } catch {
     return []
   }
 }
 
-/**
- * Sauvegarde dans le cache local de secours
- */
-function saveLocalFallback(companyId: string, items: DestinataireRapport[]) {
+function saveScopedLocalCache(companyId: string, siteId: string, sectorKey: string, items: DestinataireRapport[]) {
   try {
-    localStorage.setItem(`${LOCAL_STORAGE_KEY_PREFIX}${companyId}`, JSON.stringify(items))
+    if (typeof window === 'undefined' || !window.localStorage) return
+    const key = getScopedStorageKey(companyId, siteId, sectorKey)
+    localStorage.setItem(key, JSON.stringify(items))
+    recipientsMemoryCache.set(key, { ts: Date.now(), data: items })
   } catch {}
 }
 
 /**
- * Récupère la liste de tous les destinataires pour l'entreprise
+ * Vérification stricte d'appartenance (company_id + site_id + sector_id/sector_slug)
  */
-export async function getDestinatairesRapport(companyId: string): Promise<DestinataireRapport[]> {
-  if (!companyId) return []
+export function matchesRecipientScope(
+  item: any,
+  companyId: string,
+  siteId: string,
+  sectorSlug: string,
+  sectorId?: string
+): boolean {
+  if (!item || !companyId) return false
+  if (item.company_id && item.company_id !== companyId) return false
 
-  try {
-    const { data, error } = await supabase
-      .from('parametres_destinataires')
-      .select('*')
-      .eq('company_id', companyId)
-      .order('created_at', { ascending: false })
+  const itemSlug = canonicalSectorSlug(item.sector_slug || item.sector_id || '')
+  const targetSlug = canonicalSectorSlug(sectorSlug)
+  const itemSectorId = String(item.sector_id || '').trim()
+  const targetSectorId = String(sectorId || '').trim()
 
-    if (!error && Array.isArray(data)) {
-      saveLocalFallback(companyId, data)
-      return data as DestinataireRapport[]
-    }
-  } catch (err) {
-    console.warn('[DestinatairesReportService] Table distante indisponible, fallback local :', err)
+  const matchesSector = Boolean(
+    (itemSlug && targetSlug && itemSlug === targetSlug) ||
+    (itemSectorId && targetSectorId && itemSectorId === targetSectorId)
+  )
+  if (!matchesSector) return false
+
+  // Si un site_id explicite non par défaut est enregistré des deux côtés, vérifier la correspondance exacte
+  const itemSite = String(item.site_id || '').trim()
+  const cleanSite = String(siteId || '').trim()
+  if (itemSite && cleanSite && cleanSite !== 'default' && itemSite !== 'default' && itemSite !== cleanSite) {
+    return false
   }
 
-  return getLocalFallback(companyId)
+  return true
 }
 
 /**
- * Récupère uniquement les destinataires actifs pour l'envoi
+ * Invalide le cache pour un contexte précis (company_id, site_id, sector_id)
  */
-export async function getDestinatairesActifs(companyId: string): Promise<DestinataireRapport[]> {
-  const all = await getDestinatairesRapport(companyId)
-  return all.filter((d) => d.actif !== false)
+export function invalidateDestinatairesCache(companyId: string, scope?: RecipientScope) {
+  if (!companyId) return
+  const ctx = resolveActiveRecipientScope(companyId, scope)
+  recipientsMemoryCache.delete(ctx.cacheKey)
 }
 
 /**
- * Ajoute un nouveau destinataire
+ * Récupère la liste des destinataires STRICTEMENT isolée par (company_id, site_id, sector_id)
+ */
+export async function getDestinatairesRapport(
+  companyId: string,
+  scope?: RecipientScope,
+  forceRefresh: boolean = false
+): Promise<DestinataireRapport[]> {
+  if (!companyId) return []
+  const ctx = resolveActiveRecipientScope(companyId, scope)
+
+  if (!forceRefresh) {
+    const mem = recipientsMemoryCache.get(ctx.cacheKey)
+    if (mem && Date.now() - mem.ts < CACHE_TTL_MS) {
+      return mem.data
+    }
+  }
+
+  try {
+    let query = supabase
+      .from('parametres_destinataires')
+      .select('id, company_id, site_id, sector_id, sector_slug, email, nom, actif, is_active, created_at, updated_at')
+      .eq('company_id', companyId)
+      .or(`sector_slug.eq.${ctx.sectorSlug},sector_id.eq.${ctx.sectorSlug},sector_id.eq.${ctx.sectorId}`)
+      .order('created_at', { ascending: false })
+      .limit(100)
+
+    const { data, error } = await query
+
+    if (!error && Array.isArray(data)) {
+      const isolated = data
+        .filter((d) => matchesRecipientScope(d, companyId, ctx.siteId, ctx.sectorSlug, ctx.sectorId))
+        .map((d: any) => ({
+          ...d,
+          actif: d.is_active ?? d.actif ?? true,
+          is_active: d.is_active ?? d.actif ?? true,
+        })) as DestinataireRapport[]
+
+      saveScopedLocalCache(companyId, ctx.siteId, ctx.sectorSlug, isolated)
+      return isolated
+    }
+  } catch (err) {
+    console.warn('[DestinatairesReportService] Erreur lecture distante :', err)
+  }
+
+  return getScopedLocalCache(companyId, ctx.siteId, ctx.sectorSlug)
+}
+
+/**
+ * Récupère uniquement les destinataires actifs du secteur courant pour l'envoi
+ */
+export async function getDestinatairesActifs(
+  companyId: string,
+  scope?: RecipientScope
+): Promise<DestinataireRapport[]> {
+  const all = await getDestinatairesRapport(companyId, scope)
+  return all.filter((d) => d.actif !== false && d.is_active !== false)
+}
+
+/**
+ * Ajoute un nouveau destinataire STRICTEMENT rattaché au (company_id, site_id, sector_id/sector_slug)
+ * Confirmation Supabase obligatoire (jamais de faux succès si l'insertion échoue)
  */
 export async function ajouterDestinataireRapport(
   companyId: string,
   email: string,
   nom: string = '',
-  actif: boolean = true
+  actif: boolean = true,
+  scope?: RecipientScope
 ): Promise<{ success: boolean; destinataire?: DestinataireRapport; error?: string }> {
+  if (!companyId) {
+    return { success: false, error: 'Entreprise non identifiée.' }
+  }
+
+  const ctx = resolveActiveRecipientScope(companyId, scope)
+  if (!ctx.sectorSlug) {
+    return { success: false, error: 'Secteur actif introuvable. Veuillez sélectionner un secteur.' }
+  }
+
   const cleanEmail = email.trim().toLowerCase()
-  if (!cleanEmail || !cleanEmail.includes('@')) {
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
     return { success: false, error: 'Adresse email invalide.' }
   }
 
   const cleanNom = nom.trim() || cleanEmail.split('@')[0]
-  const newId = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : `dest-${Date.now()}`
-  const now = new Date().toISOString()
 
-  const nouveau: DestinataireRapport = {
-    id: newId,
-    company_id: companyId,
-    email: cleanEmail,
-    nom: cleanNom,
-    actif,
-    created_at: now,
-    updated_at: now,
+  // Vérification doublon uniquement dans CE secteur/site/entreprise
+  const current = await getDestinatairesRapport(companyId, scope)
+  if (current.some((d) => d.email.trim().toLowerCase() === cleanEmail)) {
+    return { success: false, error: 'Cet email est déjà enregistré dans ce secteur.' }
   }
 
-  // 1. Tenter l'insertion en BDD Supabase
   try {
+    const payload = {
+      company_id: companyId,
+      site_id: ctx.siteId,
+      sector_id: ctx.sectorSlug,
+      sector_slug: ctx.sectorSlug,
+      email: cleanEmail,
+      nom: cleanNom,
+      actif,
+      is_active: actif,
+    }
+
     const { data, error } = await supabase
       .from('parametres_destinataires')
-      .insert({
-        company_id: companyId,
-        email: cleanEmail,
-        nom: cleanNom,
-        actif,
-      })
-      .select()
+      .insert(payload)
+      .select('id, company_id, site_id, sector_id, sector_slug, email, nom, actif, is_active, created_at, updated_at')
       .single()
 
-    if (!error && data) {
-      const local = getLocalFallback(companyId)
-      saveLocalFallback(companyId, [data as DestinataireRapport, ...local.filter((x) => x.id !== data.id)])
-      return { success: true, destinataire: data as DestinataireRapport }
+    if (error || !data) {
+      const msg = error?.code === '23505'
+        ? 'Cet email est déjà enregistré dans ce secteur.'
+        : (error?.message || 'Échec de l\'enregistrement dans la base de données Supabase.')
+      return { success: false, error: msg }
     }
-  } catch (err) {
-    console.warn('[DestinatairesReportService] Erreur insertion distante, fallback local :', err)
-  }
 
-  // Fallback local
-  const current = getLocalFallback(companyId)
-  if (current.some((d) => d.email === cleanEmail)) {
-    return { success: false, error: 'Cet email est déjà enregistré.' }
+    const confirmed: DestinataireRapport = {
+      ...(data as any),
+      actif: (data as any).is_active ?? (data as any).actif ?? actif,
+      is_active: (data as any).is_active ?? (data as any).actif ?? actif,
+    }
+
+    // Mise à jour incrémentale immédiate du cache (pas de rechargement complet)
+    const updated = [confirmed, ...current.filter((x) => x.id !== confirmed.id)]
+    saveScopedLocalCache(companyId, ctx.siteId, ctx.sectorSlug, updated)
+
+    return { success: true, destinataire: confirmed }
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Erreur réseau ou base de données lors de l\'enregistrement du destinataire.',
+    }
   }
-  const updated = [nouveau, ...current]
-  saveLocalFallback(companyId, updated)
-  return { success: true, destinataire: nouveau }
 }
 
 /**
- * Active / désactive ou met à jour un destinataire
+ * Active / désactive ou met à jour un destinataire dans le périmètre strict (company_id, sector_slug)
  */
 export async function modifierDestinataireRapport(
   companyId: string,
   id: string,
-  updates: Partial<Omit<DestinataireRapport, 'id' | 'company_id'>>
+  updates: Partial<Omit<DestinataireRapport, 'id' | 'company_id'>>,
+  scope?: RecipientScope
 ): Promise<boolean> {
-  try {
-    await supabase
-      .from('parametres_destinataires')
-      .update({
-        ...updates,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', id)
-  } catch (err) {
-    console.warn('[DestinatairesReportService] Erreur update BDD :', err)
+  if (!companyId || !id) return false
+  const ctx = resolveActiveRecipientScope(companyId, scope)
+
+  const dbUpdates: Record<string, any> = {
+    ...updates,
+    updated_at: new Date().toISOString(),
+  }
+  if (typeof updates.actif === 'boolean') {
+    dbUpdates.is_active = updates.actif
+  }
+  if (typeof updates.is_active === 'boolean') {
+    dbUpdates.actif = updates.is_active
   }
 
-  const local = getLocalFallback(companyId)
-  const updated = local.map((d) => (d.id === id ? { ...d, ...updates, updated_at: new Date().toISOString() } : d))
-  saveLocalFallback(companyId, updated)
+  try {
+    const { error } = await supabase
+      .from('parametres_destinataires')
+      .update(dbUpdates)
+      .eq('id', id)
+      .eq('company_id', companyId)
+      .or(`sector_slug.eq.${ctx.sectorSlug},sector_id.eq.${ctx.sectorSlug},sector_id.eq.${ctx.sectorId}`)
+
+    if (error) {
+      console.warn('[DestinatairesReportService] Erreur update BDD :', error)
+      return false
+    }
+  } catch (err) {
+    console.warn('[DestinatairesReportService] Erreur update BDD :', err)
+    return false
+  }
+
+  // Mise à jour incrémentale du cache local uniquement sur l'élément ciblé
+  const current = getScopedLocalCache(companyId, ctx.siteId, ctx.sectorSlug)
+  const updated = current.map((d) => (d.id === id ? { ...d, ...dbUpdates } : d))
+  saveScopedLocalCache(companyId, ctx.siteId, ctx.sectorSlug, updated)
   return true
 }
 
 /**
- * Supprime un destinataire
+ * Supprime un destinataire dans le périmètre strict (company_id, sector_slug)
  */
-export async function supprimerDestinataireRapport(companyId: string, id: string): Promise<boolean> {
+export async function supprimerDestinataireRapport(
+  companyId: string,
+  id: string,
+  scope?: RecipientScope
+): Promise<boolean> {
+  if (!companyId || !id) return false
+  const ctx = resolveActiveRecipientScope(companyId, scope)
+
   try {
-    await supabase.from('parametres_destinataires').delete().eq('id', id)
+    const { error } = await supabase
+      .from('parametres_destinataires')
+      .delete()
+      .eq('id', id)
+      .eq('company_id', companyId)
+      .or(`sector_slug.eq.${ctx.sectorSlug},sector_id.eq.${ctx.sectorSlug},sector_id.eq.${ctx.sectorId}`)
+
+    if (error) {
+      console.warn('[DestinatairesReportService] Erreur suppression BDD :', error)
+      return false
+    }
   } catch (err) {
     console.warn('[DestinatairesReportService] Erreur suppression BDD :', err)
+    return false
   }
 
-  const local = getLocalFallback(companyId)
-  const updated = local.filter((d) => d.id !== id)
-  saveLocalFallback(companyId, updated)
+  const current = getScopedLocalCache(companyId, ctx.siteId, ctx.sectorSlug)
+  const updated = current.filter((d) => d.id !== id)
+  saveScopedLocalCache(companyId, ctx.siteId, ctx.sectorSlug, updated)
   return true
 }
 
@@ -195,7 +407,13 @@ export async function supprimerDestinataireRapport(companyId: string, id: string
  */
 export async function getActiveEmailProvider(): Promise<ActiveProviderStatus> {
   try {
-    const res = await fetch('/api/test-email', { method: 'GET' })
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+    const timer = controller ? setTimeout(() => controller.abort(), 5000) : null
+    const res = await fetch('/api/test-email', {
+      method: 'GET',
+      signal: controller?.signal,
+    })
+    if (timer) clearTimeout(timer)
     const text = await res.text()
     let data: any
     try {
@@ -223,9 +441,12 @@ export async function getActiveEmailProvider(): Promise<ActiveProviderStatus> {
 }
 
 /**
- * Envoie un email de test réel et retourne la confirmation du serveur
+ * Envoie un email de test réel (timeout max 12s côté client pour ne jamais geler l'UI)
  */
-export async function testEmailConnection(targetEmail: string): Promise<{
+export async function testEmailConnection(
+  targetEmail: string,
+  scope?: RecipientScope
+): Promise<{
   success: boolean
   message: string
   providerLabel?: string
@@ -233,11 +454,22 @@ export async function testEmailConnection(targetEmail: string): Promise<{
   error?: string
 }> {
   try {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+    const timer = controller ? setTimeout(() => controller.abort(), 12000) : null
+
     const response = await fetch('/api/test-email', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ testEmail: targetEmail.trim() }),
+      signal: controller?.signal,
+      body: JSON.stringify({
+        testEmail: targetEmail.trim(),
+        companyId: scope?.companyId || undefined,
+        siteId: scope?.siteId || undefined,
+        sectorId: scope?.sectorId || scope?.sectorSlug || undefined,
+        sectorSlug: scope?.sectorSlug || undefined,
+      }),
     })
+    if (timer) clearTimeout(timer)
 
     const text = await response.text()
     let data: any
@@ -267,52 +499,78 @@ export async function testEmailConnection(targetEmail: string): Promise<{
       }
     }
   } catch (err: any) {
+    const isAbort = err?.name === 'AbortError'
     return {
       success: false,
-      message: err?.message || 'Erreur réseau lors de l\'appel de test.',
-      diagnostic: 'Détails retournés : ' + (err?.message?.slice(0, 200) || 'Impossible de joindre le serveur API local ou distant.'),
+      message: isAbort
+        ? 'Délai dépassé (> 12s) lors de l\'appel SMTP.'
+        : (err?.message || 'Erreur réseau lors de l\'appel de test.'),
+      diagnostic: isAbort
+        ? 'Le serveur SMTP met trop de temps à répondre (timeout client 12s).'
+        : ('Détails retournés : ' + (err?.message?.slice(0, 200) || 'Impossible de joindre le serveur API.')),
     }
   }
 }
 
 /**
- * Récupère l'historique récent des envois d'emails (Audit Trail)
+ * Récupère l'historique récent des envois d'emails STRICTEMENT isolé par (company_id, site_id, sector_id)
  */
-export async function getEmailDeliveryHistory(companyId?: string): Promise<EmailDeliveryItem[]> {
+export async function getEmailDeliveryHistory(
+  companyId?: string,
+  scope?: RecipientScope
+): Promise<EmailDeliveryItem[]> {
+  if (!companyId) return []
+  const ctx = resolveActiveRecipientScope(companyId, scope)
   const items: EmailDeliveryItem[] = []
 
-  // 1. Tenter la lecture depuis email_delivery_logs
+  // 1. Lecture stricte depuis email_delivery_logs filtrée par entreprise + secteur
   try {
     const { data: logs, error: logErr } = await supabase
       .from('email_delivery_logs')
-      .select('id, recipient_email, email_type, status, provider, created_at, error_message, subject')
+      .select('id, company_id, site_id, sector_id, sector_slug, recipient_email, email_type, status, provider, created_at, error_message, subject, metadata')
+      .eq('company_id', companyId)
       .order('created_at', { ascending: false })
-      .limit(10)
+      .limit(30)
 
-    if (!logErr && Array.isArray(logs) && logs.length > 0) {
-      return logs as EmailDeliveryItem[]
+    if (!logErr && Array.isArray(logs)) {
+      const scopedLogs = logs.filter((l: any) => {
+        const lSlug = canonicalSectorSlug(l.sector_slug || l.sector_id || l.metadata?.sectorSlug || l.metadata?.secteurId || '')
+        const lSite = String(l.site_id || l.metadata?.siteId || '').trim()
+        if (!lSlug || lSlug !== ctx.sectorSlug) return false
+        if (lSite && ctx.siteId !== 'default' && lSite !== 'default' && lSite !== ctx.siteId) return false
+        return true
+      })
+      if (scopedLogs.length > 0) {
+        return scopedLogs.slice(0, 15) as EmailDeliveryItem[]
+      }
     }
   } catch (_) {}
 
-  // 2. Fallback de traçabilité depuis audit_logs
+  // 2. Fallback de traçabilité isolé depuis audit_logs (par company_id et secteur)
   try {
     const { data: audit, error: auditErr } = await supabase
       .from('audit_logs')
-      .select('id, action, details, created_at')
+      .select('id, company_id, sector_slug, action, details, created_at')
+      .eq('company_id', companyId)
       .in('action', ['EMAIL_SENT_SUCCESS', 'EMAIL_SENT_FAILURE', 'EMAIL_DISPATCH_REQUESTED'])
       .order('created_at', { ascending: false })
-      .limit(10)
+      .limit(20)
 
     if (!auditErr && Array.isArray(audit) && audit.length > 0) {
-      audit.forEach((a) => {
+      audit.forEach((a: any) => {
         let det: any = {}
         try {
           det = typeof a.details === 'string' ? JSON.parse(a.details) : a.details || {}
         } catch (_) {}
 
+        const aSlug = canonicalSectorSlug(a.sector_slug || det.sectorSlug || det.secteurId || '')
+        if (!aSlug || aSlug !== ctx.sectorSlug) return
+
         const isSuccess = a.action === 'EMAIL_SENT_SUCCESS'
         items.push({
           id: a.id,
+          company_id: companyId,
+          sector_slug: aSlug,
           recipient_email: Array.isArray(det.recipients) ? det.recipients.join(', ') : (det.recipient || 'Destinataire'),
           email_type: det.type || 'Rapport de caisse',
           status: isSuccess ? 'envoye' : 'echec',
@@ -322,7 +580,7 @@ export async function getEmailDeliveryHistory(companyId?: string): Promise<Email
           subject: det.subject,
         })
       })
-      return items
+      return items.slice(0, 15)
     }
   } catch (_) {}
 

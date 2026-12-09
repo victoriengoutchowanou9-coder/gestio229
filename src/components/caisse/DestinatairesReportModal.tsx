@@ -1,9 +1,9 @@
 // =============================================================================
 // GESTIO 229 SaaS — Configuration Destinataires Rapport de Caisse (Admin)
-// Gestion des emails, diagnostic de canal et test en direct (HTTPS / SMTP)
+// Isolation stricte par Entreprise + Site + Secteur & Enregistrement Instantané
 // =============================================================================
 
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useMemo } from 'react'
 import {
   Mail,
   UserPlus,
@@ -22,7 +22,8 @@ import {
   ChevronDown,
   ChevronUp,
   History,
-  Info
+  Info,
+  Building2
 } from 'lucide-react'
 import { ModalPortal } from '../modals/ModalPortal'
 import { showConfirm } from '../modals/CustomModalGestio'
@@ -30,6 +31,8 @@ import {
   DestinataireRapport,
   EmailDeliveryItem,
   ActiveProviderStatus,
+  RecipientScope,
+  resolveActiveRecipientScope,
   getDestinatairesRapport,
   ajouterDestinataireRapport,
   modifierDestinataireRapport,
@@ -43,6 +46,10 @@ interface DestinatairesReportModalProps {
   isOpen: boolean
   onClose: () => void
   companyId: string
+  siteId?: string | null
+  sectorId?: string | null
+  sectorSlug?: string | null
+  sectorName?: string | null
   isAdmin: boolean
 }
 
@@ -50,8 +57,28 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
   isOpen,
   onClose,
   companyId,
+  siteId,
+  sectorId,
+  sectorSlug,
+  sectorName,
   isAdmin
 }) => {
+  const scope: RecipientScope = useMemo(
+    () => ({
+      companyId,
+      siteId: siteId || undefined,
+      sectorId: sectorId || sectorSlug || undefined,
+      sectorSlug: sectorSlug || sectorId || undefined,
+      sectorName: sectorName || undefined,
+    }),
+    [companyId, siteId, sectorId, sectorSlug, sectorName]
+  )
+
+  const resolvedCtx = useMemo(
+    () => (companyId ? resolveActiveRecipientScope(companyId, scope) : null),
+    [companyId, scope]
+  )
+
   const [destinataires, setDestinataires] = useState<DestinataireRapport[]>([])
   const [loading, setLoading] = useState(false)
   const [emailInput, setEmailInput] = useState('')
@@ -64,7 +91,7 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
   const [providerStatus, setProviderStatus] = useState<ActiveProviderStatus | null>(null)
 
   // États pour le Test Email
-  const [testEmailInput, setTestEmailInput] = useState('victoriengoutchowanou2024@gmail.com')
+  const [testEmailInput, setTestEmailInput] = useState('')
   const [testingEmail, setTestingEmail] = useState(false)
   const [testResult, setTestResult] = useState<{
     success: boolean
@@ -73,30 +100,31 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
     providerLabel?: string
   } | null>(null)
 
-  // Historique des envois récents
+  // Historique des envois récents (strictement isolé par secteur)
   const [deliveryLogs, setDeliveryLogs] = useState<EmailDeliveryItem[]>([])
   const [showLogs, setShowLogs] = useState(false)
   const [loadingLogs, setLoadingLogs] = useState(false)
 
-  const loadData = async () => {
+  const loadData = async (forceRefresh = false) => {
     if (!companyId) return
     setLoading(true)
     try {
       const [list, pStatus] = await Promise.all([
-        getDestinatairesRapport(companyId),
-        getActiveEmailProvider()
+        getDestinatairesRapport(companyId, scope, forceRefresh),
+        providerStatus ? Promise.resolve(providerStatus) : getActiveEmailProvider()
       ])
       setDestinataires(list)
-      setProviderStatus(pStatus)
+      if (!providerStatus) setProviderStatus(pStatus)
     } finally {
       setLoading(false)
     }
   }
 
   const loadLogs = async () => {
+    if (!companyId) return
     setLoadingLogs(true)
     try {
-      const logs = await getEmailDeliveryHistory(companyId)
+      const logs = await getEmailDeliveryHistory(companyId, scope)
       setDeliveryLogs(logs)
     } finally {
       setLoadingLogs(false)
@@ -105,13 +133,15 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
 
   useEffect(() => {
     if (isOpen && companyId) {
-      loadData()
+      setDestinataires([])
+      setDeliveryLogs([])
       setErrorMessage(null)
       setSuccessMessage(null)
       setTestResult(null)
       setShowLogs(false)
+      loadData(true)
     }
-  }, [isOpen, companyId])
+  }, [isOpen, companyId, resolvedCtx?.sectorSlug, resolvedCtx?.siteId])
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -125,12 +155,16 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
 
     setSubmitting(true)
     try {
-      const res = await ajouterDestinataireRapport(companyId, emailInput, nomInput, true)
-      if (res.success) {
+      // Enregistrement direct Supabase (jamais bloqué par un appel SMTP ni rechargement complet)
+      const res = await ajouterDestinataireRapport(companyId, emailInput, nomInput, true, scope)
+      if (res.success && res.destinataire) {
+        setDestinataires((prev) => [
+          res.destinataire!,
+          ...prev.filter((d) => d.id !== res.destinataire!.id),
+        ])
         setEmailInput('')
         setNomInput('')
-        setSuccessMessage(`Destinataire ${res.destinataire?.email} ajouté avec succès.`)
-        await loadData()
+        setSuccessMessage(`Destinataire ${res.destinataire.email} ajouté au secteur ${resolvedCtx?.sectorName || resolvedCtx?.sectorSlug}.`)
       } else {
         setErrorMessage(res.error || 'Impossible d\'ajouter ce destinataire.')
       }
@@ -140,15 +174,27 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
   }
 
   const handleToggleActif = async (dest: DestinataireRapport) => {
-    await modifierDestinataireRapport(companyId, dest.id, { actif: !dest.actif })
-    await loadData()
+    const nextState = !dest.actif
+    // Mise à jour ciblée optimiste uniquement après confirmation Supabase
+    const ok = await modifierDestinataireRapport(companyId, dest.id, { actif: nextState }, scope)
+    if (ok) {
+      setDestinataires((prev) =>
+        prev.map((d) => (d.id === dest.id ? { ...d, actif: nextState, is_active: nextState } : d))
+      )
+    } else {
+      setErrorMessage('Impossible de modifier le statut de ce destinataire.')
+    }
   }
 
   const handleDelete = async (id: string) => {
     const ok = await showConfirm('Voulez-vous vraiment retirer cette adresse de la liste des destinataires ?', 'Retirer destinataire')
     if (ok) {
-      await supprimerDestinataireRapport(companyId, id)
-      await loadData()
+      const deleted = await supprimerDestinataireRapport(companyId, id, scope)
+      if (deleted) {
+        setDestinataires((prev) => prev.filter((d) => d.id !== id))
+      } else {
+        setErrorMessage('Impossible de supprimer ce destinataire.')
+      }
     }
   }
 
@@ -168,7 +214,7 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
     setTestResult(null)
 
     try {
-      const res = await testEmailConnection(target)
+      const res = await testEmailConnection(target, scope)
       setTestResult({
         success: res.success,
         message: res.message,
@@ -185,6 +231,8 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
 
   if (!isAdmin) return null
 
+  const activeSectorLabel = resolvedCtx?.sectorName || resolvedCtx?.sectorSlug?.toUpperCase() || 'SECTEUR ACTIF'
+
   return (
     <ModalPortal isOpen={isOpen} onClose={onClose} id="modal-destinataires-report">
       <div className="bg-white rounded-3xl shadow-2xl p-6 max-w-xl w-full border border-slate-200 max-h-[92vh] flex flex-col animate-in fade-in zoom-in-95 duration-150">
@@ -197,11 +245,17 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
                 <Mail className="w-5 h-5" />
               </span>
               <div>
-                <h3 className="font-extrabold text-slate-900 text-base">
-                  Destinataires du Rapport de Caisse
-                </h3>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="font-extrabold text-slate-900 text-base">
+                    Destinataires du Rapport de Caisse
+                  </h3>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-100 text-indigo-800 border border-indigo-200">
+                    <Building2 className="w-3 h-3" />
+                    {activeSectorLabel}
+                  </span>
+                </div>
                 <p className="text-xs text-slate-500">
-                  Envoi automatique dès confirmation de clôture &amp; transmission manuelle du PDF
+                  Destinataires strictement isolés pour ce secteur — envoi automatique en arrière-plan à la clôture
                 </p>
               </div>
             </div>
@@ -220,7 +274,7 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-2xl flex items-center justify-between text-xs text-slate-600">
             <div className="flex items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span>Accès réservé aux <strong>Administrateurs &amp; Dirigeants</strong></span>
+              <span>Périmètre : <strong>{activeSectorLabel}</strong></span>
             </div>
             <div className="flex items-center gap-1.5 text-indigo-700 bg-indigo-50 font-bold px-2.5 py-1 rounded-xl">
               <Clock className="w-3.5 h-3.5" />
@@ -269,7 +323,7 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
         <form onSubmit={handleAdd} className="bg-indigo-50/50 border border-indigo-100 rounded-2xl p-4 mb-3">
           <h4 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-2 flex items-center gap-1.5">
             <UserPlus className="w-3.5 h-3.5 text-indigo-600" />
-            Ajouter un destinataire officiel
+            Ajouter un destinataire officiel ({activeSectorLabel})
           </h4>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <input
@@ -314,11 +368,17 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
             {loading && <RefreshCw className="w-3 h-3 animate-spin text-slate-400" />}
           </div>
 
-          {destinataires.length === 0 ? (
+          {loading && destinataires.length === 0 ? (
+            <div className="space-y-2 py-2">
+              {[1, 2].map((idx) => (
+                <div key={idx} className="h-12 rounded-2xl bg-slate-100 animate-pulse" />
+              ))}
+            </div>
+          ) : destinataires.length === 0 ? (
             <div className="p-6 text-center bg-slate-50 rounded-2xl border border-dashed border-slate-200 text-slate-400 text-xs">
               <Mail className="w-7 h-7 mx-auto mb-1.5 opacity-40" />
-              <p className="font-semibold text-slate-600">Aucun destinataire configuré</p>
-              <p className="mt-0.5">Ajoutez ci-dessus les emails officiels recevant le rapport de clôture.</p>
+              <p className="font-semibold text-slate-600">Aucun destinataire configuré pour {activeSectorLabel}</p>
+              <p className="mt-0.5">Ajoutez ci-dessus les emails officiels recevant le rapport de clôture de ce secteur.</p>
             </div>
           ) : (
             destinataires.map((dest) => (
@@ -331,7 +391,7 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
                 }`}
               >
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="font-bold text-xs text-slate-900 truncate">
                       {dest.nom || 'Destinataire'}
                     </span>
@@ -343,6 +403,9 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
                       }`}
                     >
                       {dest.actif ? 'Actif' : 'Désactivé'}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded-md text-[9px] font-semibold bg-slate-100 text-slate-500 border border-slate-200">
+                      Secteur : {dest.sector_slug || resolvedCtx?.sectorSlug}
                     </span>
                   </div>
                   <p className="text-xs text-slate-500 font-mono truncate">{dest.email}</p>
@@ -403,7 +466,7 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
               type="email"
               value={testEmailInput}
               onChange={(e) => setTestEmailInput(e.target.value)}
-              placeholder="Adresse email de réception du test..."
+              placeholder="Saisissez une adresse email de test..."
               className="flex-1 px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-xl text-xs text-white placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-emerald-500"
             />
             <button
@@ -463,7 +526,7 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
           )}
         </div>
 
-        {/* ── Section Historique des Envois Récents (Traçabilité) ── */}
+        {/* ── Section Historique des Envois Récents (Isolé par Secteur) ── */}
         <div className="mt-3 border-t border-slate-100 pt-2.5">
           <button
             type="button"
@@ -475,7 +538,7 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
           >
             <span className="flex items-center gap-1.5">
               <History className="w-3.5 h-3.5 text-indigo-600" />
-              Historique des envois récents &amp; statut
+              Historique des envois récents ({activeSectorLabel})
             </span>
             {showLogs ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
           </button>
@@ -488,7 +551,7 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
                 </div>
               ) : deliveryLogs.length === 0 ? (
                 <div className="text-center py-3 text-slate-400">
-                  Aucun historique d'envoi récent enregistré.
+                  Aucun historique d'envoi enregistré pour ce secteur.
                 </div>
               ) : (
                 deliveryLogs.map((log) => (

@@ -71,7 +71,7 @@ export const SectorGuard: React.FC<SectorGuardProps> = ({ children }) => {
     return () => {
       mounted = false
     }
-  }, [company?.id, cleanSlug, isSubscribed, location.pathname])
+  }, [company?.id, cleanSlug, isSubscribed])
 
   // 1. État de chargement initial de l'authentification (FIX #300 - Toujours retourner un JSX valide, jamais null ou objet)
   if (status === 'loading' || status === 'idle') {

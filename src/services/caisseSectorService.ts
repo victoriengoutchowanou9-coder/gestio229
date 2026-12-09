@@ -942,21 +942,52 @@ export async function calculerSoldesSessionAutomatique(params: {
   let sumAutresModes: Record<string, number> = {}
   let caDuJour = 0
   let nbVentes = 0
+  let sumRemboursementsEspeces = 0
+  let sumRemboursementsMomo = 0
+  let sumVersementsServeursEspeces = 0
+  let sumVersementsServeursMomo = 0
+  let sumDepensesEspeces = 0
+  let sumDepensesMomo = 0
 
   try {
-    const { data: salesList } = await supabase
-      .from('sales_orders')
-      .select('id, total_amount, paid_amount, credit_amount, payment_method, payment_status, status, notes, e_mecef_uid, created_at, sector_slug, sector_meta')
-      .eq('company_id', companyId)
-      .eq('sector_slug', clean)
-      .gte('created_at', startIso)
-      .not('payment_status', 'in', '("avoir","ANNULE","annule")')
+    const [salesSettled, debtSettled, mvtsSettled, depsSettled] = await Promise.allSettled([
+      supabase
+        .from('sales_orders')
+        .select('id, total_amount, paid_amount, credit_amount, payment_method, payment_status, status, notes, e_mecef_uid, created_at, sector_slug, sector_meta')
+        .eq('company_id', companyId)
+        .eq('sector_slug', clean)
+        .gte('created_at', startIso)
+        .not('payment_status', 'in', '("avoir","ANNULE","annule")')
+        .limit(500),
+      supabase
+        .from('debt_payments')
+        .select('amount, payment_method, sector_code')
+        .eq('company_id', companyId)
+        .eq('sector_code', clean)
+        .gte('created_at', startIso)
+        .limit(300),
+      supabase
+        .from('caisse_mouvements')
+        .select('montant_especes, montant_momo, montant, type, sens, source_module')
+        .eq('company_id', companyId)
+        .eq('sector_slug', clean)
+        .eq('sens', 'entree')
+        .gte('created_at', startIso)
+        .limit(300),
+      supabase
+        .from('expenses')
+        .select('amount, payment_method, sector_slug')
+        .eq('company_id', companyId)
+        .eq('sector_slug', clean)
+        .gte('created_at', startIso)
+        .limit(300),
+    ])
 
+    const salesList = salesSettled.status === 'fulfilled' ? salesSettled.value.data : null
     if (salesList && salesList.length > 0) {
       salesList.forEach((s: any) => {
         const orderStatus = String(s.status || '').toLowerCase().trim()
         const payStatus = String(s.payment_status || '').toLowerCase().trim()
-        // Ignorer les commandes non encore encaissées ou annulées
         if (
           orderStatus === 'pending_cashier' ||
           orderStatus === 'annule' ||
@@ -980,7 +1011,6 @@ export async function calculerSoldesSessionAutomatique(params: {
           } catch (_) {}
         }
 
-        // Vérifier si la commande contient une répartition multi-modes dans notes
         let parsedBreakdown: Array<{ method: string; amount: number }> | null = null
         if (s.notes) {
           try {
@@ -998,9 +1028,9 @@ export async function calculerSoldesSessionAutomatique(params: {
             const m = String(pItem.method || pItem.mode || '').toLowerCase().trim()
             const amt = Number(pItem.amount ?? pItem.montant) || 0
             if (amt <= 0 || m === 'credit') return
-            if (['espece', 'especes', 'cash'].includes(m)) {
+            if (['espece', 'especes', 'espèces', 'cash'].includes(m)) {
               sumVentesEspeces += amt
-            } else if (m.includes('momo') || m.includes('mtn') || m.includes('moov') || m.includes('wave') || m.includes('flooz')) {
+            } else if (m.includes('momo') || m.includes('mtn') || m.includes('moov') || m.includes('wave') || m.includes('flooz') || m.includes('mobile') || m.includes('orange') || m.includes('celtiis')) {
               sumVentesMomo += amt
             } else if (m) {
               sumAutresModes[m] = (sumAutresModes[m] || 0) + amt
@@ -1009,10 +1039,7 @@ export async function calculerSoldesSessionAutomatique(params: {
           return
         }
 
-        // Mode unique : un règlement à crédit n'augmente JAMAIS les espèces ni le Mobile Money
-        if (pm === 'credit') {
-          return
-        }
+        if (pm === 'credit') return
 
         const paid = s.paid_amount !== null && s.paid_amount !== undefined
           ? Number(s.paid_amount) || 0
@@ -1020,95 +1047,57 @@ export async function calculerSoldesSessionAutomatique(params: {
 
         if (paid <= 0) return
 
-        if (['espece', 'especes', 'cash'].includes(pm)) {
+        if (['espece', 'especes', 'espèces', 'cash'].includes(pm)) {
           sumVentesEspeces += paid
-        } else if (pm.includes('momo') || pm.includes('mtn') || pm.includes('moov') || pm.includes('wave') || pm.includes('flooz')) {
+        } else if (pm.includes('momo') || pm.includes('mtn') || pm.includes('moov') || pm.includes('wave') || pm.includes('flooz') || pm.includes('mobile') || pm.includes('orange') || pm.includes('celtiis')) {
           sumVentesMomo += paid
         } else if (pm && pm !== 'credit') {
           sumAutresModes[pm] = (sumAutresModes[pm] || 0) + paid
         }
       })
     }
-  } catch (sErr) {
-    console.warn('[CAISSE-SERVICE] Erreur calcul ventes session:', sErr)
-  }
 
-  // 3. Remboursements créances (debt_payments isolés par sector_code)
-  let sumRemboursementsEspeces = 0
-  let sumRemboursementsMomo = 0
-
-  try {
-    const { data: debtPays } = await supabase
-      .from('debt_payments')
-      .select('amount, payment_method, sector_code')
-      .eq('company_id', companyId)
-      .eq('sector_code', clean)
-      .gte('created_at', startIso)
-
+    const debtPays = debtSettled.status === 'fulfilled' ? debtSettled.value.data : null
     if (debtPays && debtPays.length > 0) {
       debtPays.forEach((dp: any) => {
         const amt = Number(dp.amount) || 0
         const m = (dp.payment_method || '').toLowerCase()
-        if (['espece', 'especes', 'cash'].includes(m)) {
+        if (['espece', 'especes', 'espèces', 'cash'].includes(m)) {
           sumRemboursementsEspeces += amt
-        } else if (m.includes('momo') || m.includes('mtn') || m.includes('moov') || m.includes('wave')) {
+        } else if (m.includes('momo') || m.includes('mtn') || m.includes('moov') || m.includes('wave') || m.includes('flooz') || m.includes('mobile') || m.includes('orange') || m.includes('celtiis')) {
           sumRemboursementsMomo += amt
         }
       })
     }
-  } catch (_) {}
 
-  // 3b. Mouvements d'entrée directs de caisse (notamment versements des serveuses Bar/Restaurant)
-  let sumVersementsServeursEspeces = 0
-  let sumVersementsServeursMomo = 0
-
-  try {
-    const { data: mvtsDirects } = await supabase
-      .from('caisse_mouvements')
-      .select('montant_especes, montant_momo, montant, type, sens, source_module')
-      .eq('company_id', companyId)
-      .eq('sector_slug', clean)
-      .eq('sens', 'entree')
-      .gte('created_at', startIso)
-
+    const mvtsDirects = mvtsSettled.status === 'fulfilled' ? mvtsSettled.value.data : null
     if (mvtsDirects && mvtsDirects.length > 0) {
       mvtsDirects.forEach((m: any) => {
-        // Ignorer les ventes déjà comptées via sales_orders pour éviter les doublons
         if (m.type === 'vente' || m.source_module === 'vente_pos') return
         const isCash = (Number(m.montant_especes) > 0) || (m.type === 'especes') || (!m.montant_momo && m.sens === 'entree')
         const isMomo = (Number(m.montant_momo) > 0) || (m.type === 'momo')
-        const esp = Number(m.montant_especes) || (isCash ? Number(m.montant) || 0 : 0)
-        const mo = Number(m.montant_momo) || (isMomo ? Number(m.montant) || 0 : 0)
+        const esp = Number(m.montant_especes) || (isCash ? Number(m.montant ?? m.amount) || 0 : 0)
+        const mo = Number(m.montant_momo) || (isMomo ? Number(m.montant ?? m.amount) || 0 : 0)
         sumVersementsServeursEspeces += esp
         sumVersementsServeursMomo += mo
       })
     }
-  } catch (_) {}
 
-  // 4. Dépenses de la session (table officielle expenses isolée par sector_slug)
-  let sumDepensesEspeces = 0
-  let sumDepensesMomo = 0
-
-  try {
-    const { data: deps } = await supabase
-      .from('expenses')
-      .select('amount, payment_method, sector_slug')
-      .eq('company_id', companyId)
-      .eq('sector_slug', clean)
-      .gte('created_at', startIso)
-
+    const deps = depsSettled.status === 'fulfilled' ? depsSettled.value.data : null
     if (deps && deps.length > 0) {
       deps.forEach((d: any) => {
         const amt = Number(d.amount) || 0
         const m = (d.payment_method || '').toLowerCase()
-        if (['espece', 'especes', 'cash'].includes(m)) {
+        if (['espece', 'especes', 'espèces', 'cash'].includes(m)) {
           sumDepensesEspeces += amt
-        } else if (m.includes('momo') || m.includes('mtn') || m.includes('moov')) {
+        } else if (m.includes('momo') || m.includes('mtn') || m.includes('moov') || m.includes('wave') || m.includes('flooz') || m.includes('mobile') || m.includes('orange') || m.includes('celtiis')) {
           sumDepensesMomo += amt
         }
       })
     }
-  } catch (_) {}
+  } catch (sErr) {
+    console.warn('[CAISSE-SERVICE] Erreur calcul synthèse session:', sErr)
+  }
 
   // 5. Versements sortants vers trésorerie (demandes_retrait & treasury_transfers isolés par secteur/caisse)
   let sumVersementsEspeces = 0

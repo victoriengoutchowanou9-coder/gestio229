@@ -488,6 +488,8 @@ export async function blobToBase64(blob: Blob): Promise<string> {
 export async function envoyerRapportCaisseMail(params: {
   companyId: string
   secteurId: string
+  sectorSlug?: string
+  siteId?: string
   caisseId?: string
   date: string
   heure?: string
@@ -506,18 +508,24 @@ export async function envoyerRapportCaisseMail(params: {
     top5Produits?: Array<{ nom: string; quantite?: number; qte?: number; totalVentes?: number; montant?: number }>
     [key: string]: any
   }
-}): Promise<{ success: boolean; message: string; recipients: string[] }> {
-  const { companyId, secteurId, caisseId, date, heure, pdfBase64, emails, metadata } = params
+}): Promise<{ success: boolean; message: string; recipients: string[]; queued?: boolean }> {
+  const { companyId, secteurId, sectorSlug, siteId, caisseId, date, heure, pdfBase64, emails, metadata } = params
 
   try {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+    const timer = controller ? setTimeout(() => controller.abort(), 12000) : null
+
     const response = await fetch('/api/send-rapport-pdf', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
       },
+      signal: controller?.signal,
       body: JSON.stringify({
         companyId,
         secteurId,
+        sectorSlug: sectorSlug || secteurId,
+        siteId: siteId || (typeof window !== 'undefined' ? localStorage.getItem('gestio229_active_site_id') || localStorage.getItem('gestio229_active_activity_id') || undefined : undefined),
         caisseId,
         date,
         heure: heure || new Date().toLocaleTimeString('fr-BJ', { hour: '2-digit', minute: '2-digit' }),
@@ -526,6 +534,7 @@ export async function envoyerRapportCaisseMail(params: {
         metadata
       })
     })
+    if (timer) clearTimeout(timer)
 
     const text = await response.text()
     let result: any
@@ -549,6 +558,9 @@ export async function envoyerRapportCaisseMail(params: {
       recipients: result.recipients || emails || []
     }
   } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error("Délai d'envoi dépassé (> 12s). Le rapport reste généré et pourra être retransmis.")
+    }
     console.error('[envoyerRapportCaisseMail] Erreur appel API backend :', err)
     throw err
   }

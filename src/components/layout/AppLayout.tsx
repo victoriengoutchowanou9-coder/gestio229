@@ -66,7 +66,7 @@ const AppLayout: React.FC = () => {
     return () => {
       mounted = false
     }
-  }, [company?.id, cleanSectorSlug, location.pathname])
+  }, [company?.id, cleanSectorSlug])
 
   // Attente résiliente avec skeleton léger si company est en cours de chargement
   if (!company && (status === 'idle' || status === 'loading')) {

@@ -832,7 +832,51 @@ export async function initialiserSecteursInscription(
  *    - Les secteurs ajoutés après inscription ne bénéficient pas de gratuité (statut en_attente_paiement).
  *    - Ne facture jamais un secteur bénéficiant encore de sa période gratuite.
  */
+const _sectorAccessCache = new Map<string, { ts: number; value: VerificationAccesSecteurResult }>()
+const _sectorAccessInFlight = new Map<string, Promise<VerificationAccesSecteurResult>>()
+const SECTOR_ACCESS_CACHE_TTL_MS = 30000
+
+export function invalidateSectorAccessCache(entrepriseId?: string) {
+  if (!entrepriseId) {
+    _sectorAccessCache.clear()
+    return
+  }
+  for (const key of _sectorAccessCache.keys()) {
+    if (key.startsWith(`${entrepriseId}:`)) _sectorAccessCache.delete(key)
+  }
+}
+
 export async function evaluerAccesSecteur(
+  entrepriseId: string,
+  sectorSlug: string,
+  companyCreatedAt?: string,
+  isInitialSector: boolean = false
+): Promise<VerificationAccesSecteurResult> {
+  const cleanSlug = canonicalSectorSlug(sectorSlug)
+  const cacheKey = `${entrepriseId}:${cleanSlug}:${isInitialSector ? '1' : '0'}`
+  const cached = _sectorAccessCache.get(cacheKey)
+  if (cached && Date.now() - cached.ts < SECTOR_ACCESS_CACHE_TTL_MS) {
+    return cached.value
+  }
+  const existingPromise = _sectorAccessInFlight.get(cacheKey)
+  if (existingPromise) {
+    return existingPromise
+  }
+  const promise = _evaluerAccesSecteurCore(entrepriseId, sectorSlug, companyCreatedAt, isInitialSector)
+    .then((res) => {
+      _sectorAccessCache.set(cacheKey, { ts: Date.now(), value: res })
+      _sectorAccessInFlight.delete(cacheKey)
+      return res
+    })
+    .catch((err) => {
+      _sectorAccessInFlight.delete(cacheKey)
+      throw err
+    })
+  _sectorAccessInFlight.set(cacheKey, promise)
+  return promise
+}
+
+async function _evaluerAccesSecteurCore(
   entrepriseId: string,
   sectorSlug: string,
   companyCreatedAt?: string,

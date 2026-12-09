@@ -430,15 +430,22 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({ isOpen, onClos
     setIsSaving(true)
 
     try {
-      // 1. Détermination du code produit (automatique si non saisi)
+      // 1. Détermination du code produit (automatique si non saisi, requête ciblée limitée à 50 codes)
       let finalCode = form.code.trim().toUpperCase()
 
       if (!finalCode) {
-        // Logique de codification automatique de l'entreprise
-        const { data: existingProds, error: fetchCodesErr } = await supabase
+        let codeQuery = supabase
           .from('products')
           .select('code')
           .eq('company_id', company.id)
+          .order('created_at', { ascending: false })
+          .limit(50)
+
+        if (activeSectorSlug) {
+          codeQuery = codeQuery.eq('sector_slug', activeSectorSlug)
+        }
+
+        const { data: existingProds, error: fetchCodesErr } = await codeQuery
 
         if (fetchCodesErr) {
           console.warn('Erreur vérification codes existants:', fetchCodesErr)
@@ -450,21 +457,12 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({ isOpen, onClos
         let detectedPrefix = 'PRD-'
 
         codes.forEach((c: string) => {
-          const prdMatch = c.match(/^PRD-(\d+)$/)
+          const prdMatch = c.match(/^(?:PRD|PROD|ART)-(\d+)$/)
           if (prdMatch) {
             const n = parseInt(prdMatch[1], 10)
             if (!isNaN(n) && n > maxNum) {
               maxNum = n
-              detectedPrefix = 'PRD-'
-            }
-          } else {
-            const artMatch = c.match(/^ART-(\d+)$/)
-            if (artMatch) {
-              const n = parseInt(artMatch[1], 10)
-              if (!isNaN(n) && n > maxNum) {
-                maxNum = n
-                detectedPrefix = 'ART-'
-              }
+              detectedPrefix = c.startsWith('PROD-') ? 'PROD-' : c.startsWith('ART-') ? 'ART-' : 'PRD-'
             }
           }
         })
@@ -477,12 +475,13 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({ isOpen, onClos
         }
         finalCode = candidateCode
       } else {
-        // Vérification de l'unicité du code dans l'entreprise connectée (isolation stricte)
+        // Vérification ciblée de l'unicité du code dans l'entreprise connectée
         const { data: duplicate } = await supabase
           .from('products')
           .select('id, code')
           .eq('company_id', company.id)
           .ilike('code', finalCode)
+          .limit(1)
           .maybeSingle()
 
         if (duplicate) {
@@ -554,10 +553,7 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({ isOpen, onClos
         qte_emballage: activeSectorSlug === 'brasserie' && selectedEmballageId ? (Number(qteEmballageParUnite) || 1) : null,
       }
 
-      let autoCode = finalCode
-      if (!autoCode) {
-        autoCode = await getNextSectorCode('products', 'PROD', companyId || '', activeSectorSlug)
-      }
+      const autoCode = finalCode
 
       // 3. Préparation du payload optimisé pour Supabase
       const coefVal = Math.max(0.0001, Number(form.coef) || 1)
@@ -697,64 +693,62 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({ isOpen, onClos
         return
       }
 
-      // 4b. Association emballage pour Brasserie & Dépôt de Boissons
+      // 4b/4c. Enregistrement parallèle des stocks initiaux & emballage sans bloquer l'enregistrement produit
+      const secondaryWrites: PromiseLike<any>[] = []
+      const cId = company?.id || companyId || ''
+
       if (savedRecord?.id && sectorSlug === 'brasserie' && selectedEmballageId) {
-        try {
-          const cId = company?.id || companyId || ''
-          await supabase.from('brasserie_produit_emballage').insert({
-            company_id: cId,
-            sector_slug: 'brasserie',
-            product_id: savedRecord.id,
-            emballage_id: selectedEmballageId,
-            qte_emballage_par_unite: Number(qteEmballageParUnite) || 1,
-            is_active: true
-          })
-        } catch (peErr) {
-          console.warn('[NewProductModal] Échec brasserie_produit_emballage:', peErr)
-        }
+        secondaryWrites.push(
+          Promise.resolve(
+            supabase.from('brasserie_produit_emballage').insert({
+              company_id: cId,
+              sector_slug: 'brasserie',
+              product_id: savedRecord.id,
+              emballage_id: selectedEmballageId,
+              qte_emballage_par_unite: Number(qteEmballageParUnite) || 1,
+              is_active: true
+            })
+          ).catch((peErr) => console.warn('[NewProductModal] Échec brasserie_produit_emballage:', peErr))
+        )
       }
 
-      // 4c. Enregistrement sécurisé du stock initial (stock_magasin & mouvements)
       if (savedRecord?.id && (parsedMagasin > 0 || parsedVente > 0)) {
-        const cId = company?.id || companyId || ''
-        try {
-          await supabase.from('stock_magasin').upsert({
-            produit_id: savedRecord.id,
-            stock_ucd: parsedMagasin,
-            ucd: form.ucd
-          }, { onConflict: 'produit_id' })
-        } catch (smErr) {
-          console.warn('[NewProductModal] stock_magasin notice:', smErr)
-        }
+        secondaryWrites.push(
+          Promise.resolve(
+            supabase.from('stock_magasin').upsert({
+              produit_id: savedRecord.id,
+              stock_ucd: parsedMagasin,
+              ucd: form.ucd
+            }, { onConflict: 'produit_id' })
+          ).catch((smErr) => console.warn('[NewProductModal] stock_magasin notice:', smErr)),
+          Promise.resolve(
+            supabase.from('stocks_magazin').insert({
+              company_id: cId,
+              produit: form.name.trim(),
+              produit_id: savedRecord.id,
+              quantite: parsedMagasin,
+              stock_ucd: parsedMagasin,
+              unite: form.ucd,
+              ucd: form.ucd,
+              reference_bl: 'STOCK-INITIAL',
+              notes: 'Stock initial saisi à la création du produit'
+            })
+          ).catch((smzErr) => console.warn('[NewProductModal] stocks_magazin notice:', smzErr)),
+          Promise.resolve(
+            supabase.from('stock_movements').insert({
+              company_id: cId,
+              product_id: savedRecord.id,
+              movement_type: 'INITIAL',
+              quantity: parsedMagasin,
+              unit: form.ucd,
+              notes: 'Stock initial à la création'
+            })
+          ).catch((mErr) => console.warn('[NewProductModal] stock_movements notice:', mErr))
+        )
+      }
 
-        try {
-          await supabase.from('stocks_magazin').insert({
-            company_id: cId,
-            produit: form.name.trim(),
-            produit_id: savedRecord.id,
-            quantite: parsedMagasin,
-            stock_ucd: parsedMagasin,
-            unite: form.ucd,
-            ucd: form.ucd,
-            reference_bl: 'STOCK-INITIAL',
-            notes: 'Stock initial saisi à la création du produit'
-          })
-        } catch (smzErr) {
-          console.warn('[NewProductModal] stocks_magazin notice:', smzErr)
-        }
-
-        try {
-          await supabase.from('stock_movements').insert({
-            company_id: cId,
-            product_id: savedRecord.id,
-            movement_type: 'INITIAL',
-            quantity: parsedMagasin,
-            unit: form.ucd,
-            notes: 'Stock initial à la création'
-          })
-        } catch (mErr) {
-          console.warn('[NewProductModal] stock_movements notice:', mErr)
-        }
+      if (secondaryWrites.length > 0) {
+        await Promise.allSettled(secondaryWrites)
       }
 
       const savedProduct = {
@@ -775,18 +769,19 @@ export const NewProductModal: React.FC<NewProductModalProps> = ({ isOpen, onClos
       setIsSaving(false)
       if (onSuccess) onSuccess(savedProduct)
 
-      // Traçabilité Audit automatique
-      try {
-        const { logAuditEvent } = await import('../../services/auditService')
-        await logAuditEvent({
-          companyId: company.id,
-          module: 'Stocks',
-          action: 'CREATION_PRODUIT',
-          description: `Création du produit [${finalCode}] "${form.name.trim()}" - Magasin: ${parsedMagasin} ${form.ucd}, Vente: ${parsedVente} ${form.uv}`,
-          entityName: 'products',
-          entityId: savedRecord?.id
-        })
-      } catch (e) {}
+      // Traçabilité Audit asynchrone en arrière-plan (ne bloque jamais l'UI)
+      void import('../../services/auditService')
+        .then(({ logAuditEvent }) =>
+          logAuditEvent({
+            companyId: company.id,
+            module: 'Stocks',
+            action: 'CREATION_PRODUIT',
+            description: `Création du produit [${finalCode}] "${form.name.trim()}" - Magasin: ${parsedMagasin} ${form.ucd}, Vente: ${parsedVente} ${form.uv}`,
+            entityName: 'products',
+            entityId: savedRecord?.id
+          })
+        )
+        .catch(() => {})
 
       // Modale verte de confirmation professionnelle GESTIO 229
       await showModal({

@@ -709,8 +709,10 @@ const ClientsPage: React.FC = () => {
           .from('sales_orders')
           .select('id, order_number, order_date, total_amount, paid_amount, credit_amount, payment_status, customer_id, customer_name, created_at, notes')
           .eq('company_id', currentCompanyId)
+          .in('customer_id', clientIds)
           .or('credit_amount.gt.0,payment_status.eq.credit,payment_status.eq.partiel')
           .order('created_at', { ascending: true })
+          .limit(250)
       ])
 
       if (debtsRes.data) {
@@ -957,12 +959,16 @@ const ClientsPage: React.FC = () => {
 
     setSaving(true)
     try {
-      // Vérification anti-doublon dans la même entreprise et le même secteur
+      // Vérification ciblée anti-doublon dans la même entreprise et le même secteur
       const trimmedName = form.name.trim()
       const trimmedPhone = form.phone.trim()
+      const orParts = [`name.ilike.${trimmedName}`, `phone.eq.${trimmedPhone}`]
+      if (trimmedIfu) orParts.push(`ifu_number.eq.${trimmedIfu}`)
       const { data: existingClients } = await supabaseTenant('clients')
         .select('id, code, name, phone, ifu_number')
         .eq('is_active', true)
+        .or(orParts.join(','))
+        .limit(10)
 
       const duplicate = (existingClients || []).find((c: any) => {
         if (trimmedIfu && c.ifu_number && String(c.ifu_number).trim() === trimmedIfu) return true

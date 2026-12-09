@@ -218,14 +218,18 @@ async function sendViaResend(
       }))
     }
 
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 9000)
     const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiKey}`,
       },
+      signal: controller.signal,
       body: JSON.stringify(payload),
     })
+    clearTimeout(timer)
 
     const data = await res.json()
     if (!res.ok || data.error) {
@@ -265,14 +269,18 @@ async function sendViaBrevo(
       }))
     }
 
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 9000)
     const res = await fetch('https://api.brevo.com/v3/smtp/email', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'api-key': apiKey,
       },
+      signal: controller.signal,
       body: JSON.stringify(payload),
     })
+    clearTimeout(timer)
 
     const data = await res.json()
     if (!res.ok || data.code) {
@@ -300,10 +308,17 @@ function createSmtpTransporter(port: number, secure: boolean) {
     secure,
     auth: { user, pass },
     tls: { rejectUnauthorized: false },
-    connectionTimeout: 5000,
-    greetingTimeout: 5000,
-    socketTimeout: 10000,
+    connectionTimeout: 4000,
+    greetingTimeout: 4000,
+    socketTimeout: 9000,
   })
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return await Promise.race([
+    promise,
+    new Promise<T>((_, reject) => setTimeout(() => reject(new Error(label)), ms)),
+  ])
 }
 
 export const createResilientTransporter = createSmtpTransporter
@@ -338,12 +353,25 @@ export async function sendTrackedEmail(options: EmailSendOptions): Promise<Email
 
   let logId: string | undefined
   const primaryRecipient = cleanRecipients[0]
+  const meta = options.metadata || {}
+  const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  const scopedCompanyId = meta.companyId && uuidRegex.test(String(meta.companyId)) ? String(meta.companyId) : null
+  const scopedSiteId = meta.siteId ? String(meta.siteId) : null
+  const rawSec = meta.sectorSlug || meta.secteurId || meta.sectorId || ''
+  const scopedSectorSlug = rawSec ? String(rawSec).toLowerCase().trim().replace(/^sec-/, '') : null
+  const scopedSectorId = meta.sectorId ? String(meta.sectorId) : scopedSectorSlug
+  const scopedCaisseId = meta.caisseId ? String(meta.caisseId) : null
 
-  // 1. Enregistrement initial dans email_delivery_logs (si table présente)
+  // 1. Enregistrement initial dans email_delivery_logs (isolé par entreprise, site et secteur)
   try {
     const { data: logRow } = await sb
       .from('email_delivery_logs')
       .insert({
+        company_id: scopedCompanyId,
+        site_id: scopedSiteId,
+        sector_id: scopedSectorId,
+        sector_slug: scopedSectorSlug,
+        caisse_id: scopedCaisseId,
         recipient_email: primaryRecipient,
         email_type: options.emailType,
         status: 'demande',
@@ -351,7 +379,7 @@ export async function sendTrackedEmail(options: EmailSendOptions): Promise<Email
         subject: options.subject,
         ip_address: options.clientIp || null,
         metadata: {
-          ...(options.metadata || {}),
+          ...meta,
           all_recipients: cleanRecipients,
           has_attachments: !!(options.attachments && options.attachments.length > 0),
         },
@@ -361,9 +389,11 @@ export async function sendTrackedEmail(options: EmailSendOptions): Promise<Email
 
     logId = logRow?.id
   } catch (err: any) {
-    // Si la table email_delivery_logs n'est pas encore créée, fallback transparent sur audit_logs
+    // Fallback transparent sur audit_logs
     try {
       await sb.from('audit_logs').insert({
+        company_id: scopedCompanyId,
+        sector_slug: scopedSectorSlug,
         action: 'EMAIL_DISPATCH_REQUESTED',
         entity_name: 'email_service',
         details: JSON.stringify({
@@ -371,6 +401,8 @@ export async function sendTrackedEmail(options: EmailSendOptions): Promise<Email
           recipientsCount: cleanRecipients.length,
           type: options.emailType,
           subject: options.subject,
+          sectorSlug: scopedSectorSlug,
+          siteId: scopedSiteId,
         }),
       })
     } catch (_) {}
@@ -449,38 +481,50 @@ export async function sendTrackedEmail(options: EmailSendOptions): Promise<Email
     const secondPort = prefer587 ? 465 : 587
     const secondSecure = prefer587 ? true : false
 
-    // Tentative 1 : Port prioritaire (587 par défaut — rapide et non bloqué par AWS Lambda / Vercel)
+    // Tentative 1 : Port prioritaire avec timeout strict <= 10s
+    const smtpDeadline = Date.now() + 9500
     try {
       const transporterFirst = createSmtpTransporter(firstPort, firstSecure)
-      info = await transporterFirst.sendMail({
-        from: fromHeader,
-        to: cleanRecipients.join(', '),
-        subject: options.subject,
-        html: options.html,
-        text: options.text || options.html.replace(/<[^>]+>/g, ' '),
-        attachments: nodemailerAttachments,
-      })
-      activeSmtpProvider = firstPort === 465 ? 'smtp_gmail_465' : 'smtp_gmail_587'
-    } catch (errFirst: any) {
-      lastSmtpError = errFirst
-      console.warn(`[EmailHelper] Port ${firstPort} échoué (${errFirst?.message}), repli vers Port ${secondPort}...`)
-
-      // Tentative 2 : Port de secours
-      try {
-        const transporterSecond = createSmtpTransporter(secondPort, secondSecure)
-        info = await transporterSecond.sendMail({
+      info = await withTimeout(
+        transporterFirst.sendMail({
           from: fromHeader,
           to: cleanRecipients.join(', '),
           subject: options.subject,
           html: options.html,
           text: options.text || options.html.replace(/<[^>]+>/g, ' '),
           attachments: nodemailerAttachments,
-        })
-        activeSmtpProvider = secondPort === 465 ? 'smtp_gmail_465' : 'smtp_gmail_587'
-        lastSmtpError = null
-      } catch (errSecond: any) {
-        lastSmtpError = errSecond
-        console.error(`[EmailHelper] Port ${secondPort} échoué également :`, errSecond?.message)
+        }),
+        Math.max(3000, smtpDeadline - Date.now()),
+        `Délai SMTP port ${firstPort} dépassé (timeout 10s)`
+      )
+      activeSmtpProvider = firstPort === 465 ? 'smtp_gmail_465' : 'smtp_gmail_587'
+    } catch (errFirst: any) {
+      lastSmtpError = errFirst
+      console.warn(`[EmailHelper] Port ${firstPort} échoué (${errFirst?.message})`)
+
+      const remainingMs = smtpDeadline - Date.now()
+      // Tentative 2 uniquement si du budget (< 10s global) reste disponible
+      if (remainingMs > 3000) {
+        try {
+          const transporterSecond = createSmtpTransporter(secondPort, secondSecure)
+          info = await withTimeout(
+            transporterSecond.sendMail({
+              from: fromHeader,
+              to: cleanRecipients.join(', '),
+              subject: options.subject,
+              html: options.html,
+              text: options.text || options.html.replace(/<[^>]+>/g, ' '),
+              attachments: nodemailerAttachments,
+            }),
+            remainingMs,
+            `Délai SMTP port ${secondPort} dépassé (timeout 10s)`
+          )
+          activeSmtpProvider = secondPort === 465 ? 'smtp_gmail_465' : 'smtp_gmail_587'
+          lastSmtpError = null
+        } catch (errSecond: any) {
+          lastSmtpError = errSecond
+          console.error(`[EmailHelper] Port ${secondPort} échoué également :`, errSecond?.message)
+        }
       }
     }
 

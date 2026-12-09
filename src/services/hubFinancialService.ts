@@ -246,7 +246,10 @@ export async function fetchCompanyCreances(companyId: string): Promise<Record<st
       .from('sales_orders')
       .select('id, sector_slug, total_amount, paid_amount, credit_amount, payment_status, status')
       .eq('company_id', companyId)
-      .not('status', 'in', '("annule","annulée","cancelled","CANCELLED")');
+      .not('status', 'in', '("annule","annulée","cancelled","CANCELLED")')
+      .or('credit_amount.gt.0,payment_status.in.(credit,partiel,unpaid,en_attente)')
+      .order('created_at', { ascending: false })
+      .limit(500);
 
     if (!error && Array.isArray(sales)) {
       sales.forEach((s: any) => {

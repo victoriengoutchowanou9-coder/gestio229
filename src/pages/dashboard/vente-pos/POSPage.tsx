@@ -715,19 +715,21 @@ export const POSPage: React.FC = () => {
       }
 
       const { data, error: prodsError } = await supabaseTenant('products')
-        .select('*, category:product_categories(name)')
+        .select('id, code, name, unit, ucd, uv, coef, cost_price, selling_price, wholesale_price, stock_magasin, stock_vente, min_stock_alert, tva_rate, vat_rate, is_taxable, is_vat_subject, is_aib_subject, aib_rate, batch_pricing, sector_slug, sector_meta, restaurant_circuit, is_matiere_premiere, is_active, category_id, category:product_categories(name)')
         .neq('is_active', false)
         .order('name')
+        .limit(500)
       if (!prodsError && data) {
         // Isolation stricte : filtrer obligatoirement pour le secteur actif
         rawProds = filterItemsForSector(data, currentSectorSlug)
       } else {
         const { data: fbData } = await supabase
           .from('products')
-          .select('*')
+          .select('id, code, name, unit, ucd, uv, coef, cost_price, selling_price, wholesale_price, stock_magasin, stock_vente, min_stock_alert, tva_rate, is_taxable, is_aib_subject, aib_rate, batch_pricing, sector_slug, sector_meta, is_active')
           .eq('company_id', companyId)
           .neq('is_active', false)
           .order('name')
+          .limit(500)
         if (fbData && fbData.length > 0) {
           // RÈGLE ABSOLUE : Si un secteur n'a aucun produit, rawProds RESTE VIDE [] !
           // Ne JAMAIS basculer sur fbData brut qui mélange les secteurs
@@ -782,16 +784,18 @@ export const POSPage: React.FC = () => {
     try {
       let rawCusts: any[] = []
       const { data, error: custsError } = await supabaseTenant('customers')
-        .select('*')
+        .select('id, code, name, phone, ifu_number, email, address, city, credit_limit, current_debt, credit_authorized, discount_eligible, discount_rate, is_active, sector_slug, sector_meta, notes')
         .order('name')
+        .limit(500)
       if (!custsError && data) {
         rawCusts = filterItemsForSector(data, currentSectorSlug)
       } else {
         const { data: fbCusts } = await supabase
           .from('customers')
-          .select('*')
+          .select('id, code, name, phone, ifu_number, email, address, city, credit_limit, current_debt, credit_authorized, discount_eligible, discount_rate, is_active, sector_slug, sector_meta, notes')
           .eq('company_id', companyId)
           .order('name')
+          .limit(500)
         if (fbCusts && fbCusts.length > 0) {
           // RÈGLE ABSOLUE : Si 0 client dans ce secteur, rawCusts RESTE VIDE [] !
           rawCusts = filterItemsForSector(fbCusts, currentSectorSlug)

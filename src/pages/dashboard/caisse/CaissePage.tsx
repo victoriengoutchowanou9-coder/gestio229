@@ -430,6 +430,7 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
           .select('id, code, name, phone, current_debt, credit_limit, credit_authorized, is_active, sector_slug')
           .eq('company_id', compId)
           .order('name')
+          .limit(300)
       ])
       // Fusionner les bons sales_orders + imprimerie_commandes (dédoublonnés par id)
       const allBons = [...list]
@@ -678,10 +679,11 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
       // 1. Ventes du jour réelles depuis Supabase filtrées strictement par secteur et date Cotonou
       const { data: sales, error } = await supabase
         .from('sales_orders')
-        .select('*, customer:customers(id, name, ifu_number)')
+        .select('id, order_number, order_date, created_at, updated_at, paid_at, total_amount, paid_amount, credit_amount, subtotal_ht, total_cost, tva_amount, aib_amount, status, payment_status, payment_method, sector_slug, notes, e_mecef_uid, customer_id, customer_name, customer:customers(id, name, ifu_number)')
         .eq('company_id', currentCompanyId)
         .gte('created_at', querySinceIso)
         .order('created_at', { ascending: false })
+        .limit(500)
 
       if (error) console.warn('Erreur chargement sales_orders :', error)
       const realSales = filterItemsForSector(sales || [], currentSectorSlug).filter((s: any) => {
@@ -791,10 +793,11 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
       try {
         const { data: repayments } = await supabase
           .from('customer_repayments')
-          .select('*, customer:customers(name)')
+          .select('id, amount, payment_method, payment_date, repayment_date, created_at, reference, sector_slug, customer_id, customer:customers(name)')
           .eq('company_id', currentCompanyId)
           .gte('created_at', querySinceIso)
           .order('created_at', { ascending: false })
+          .limit(200)
         if (repayments && repayments.length > 0) {
           const existingIds = new Set(repList.map((r: any) => r.id))
           const existingRefs = new Set(repList.map((r: any) => r.reference).filter(Boolean))
@@ -813,11 +816,12 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
         try {
           const { data: auditReps } = await supabase
             .from('audit_logs')
-            .select('*')
+            .select('id, created_at, details, sector_slug')
             .eq('company_id', currentCompanyId)
             .eq('action', 'REMBOURSEMENT_CREANCE')
             .gte('created_at', querySinceIso)
             .order('created_at', { ascending: false })
+            .limit(100)
           if (auditReps && auditReps.length > 0) {
             repList = filterItemsForSector(auditReps, currentSectorSlug)
               .filter((a: any) => extractCotonouDate(null, a.created_at) === todayBenin)
@@ -842,10 +846,11 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
       try {
         const { data: expData } = await supabase
           .from('expenses')
-          .select('*')
+          .select('id, title, category, amount, payment_method, mode_paiement, expense_date, date_depense, created_at, sector_slug, sector_meta, notes')
           .eq('company_id', currentCompanyId)
           .gte('created_at', querySinceIso)
           .order('created_at', { ascending: false })
+          .limit(250)
         if (expData) {
           expList = filterItemsForSector(expData, currentSectorSlug).filter((e: any) =>
             extractCotonouDate(e.expense_date || e.date_depense, e.created_at) === todayBenin
@@ -1704,19 +1709,22 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
       const finalEspecesJour = syn.entreesEspeces
       const finalMomoJour = syn.entreesMomo
 
-      // 2. Destinataires actifs configurés
+      // 2. Destinataires actifs configurés STRICTEMENT pour ce secteur & ce site
+      const activeSiteId = typeof window !== 'undefined'
+        ? (localStorage.getItem('gestio229_active_site_id') || localStorage.getItem('gestio229_active_activity_id') || undefined)
+        : undefined
+      const recipientScope = {
+        companyId: currentCompanyId,
+        siteId: activeSiteId,
+        sectorId: secteurActif?.id || currentSectorSlug,
+        sectorSlug: currentSectorSlug,
+        sectorName: secteurActif?.nom || currentSectorSlug.toUpperCase(),
+      }
       let recipientEmails: string[] = []
       try {
-        const destActifs = await getDestinatairesActifs(currentCompanyId)
-        recipientEmails = destActifs.map((d) => d.email.trim().toLowerCase()).filter(Boolean)
+        const destActifs = await getDestinatairesActifs(currentCompanyId, recipientScope)
+        recipientEmails = Array.from(new Set(destActifs.map((d) => d.email.trim().toLowerCase()).filter(Boolean)))
       } catch (_) {}
-
-      // Fallbacks légitimes si aucun destinataire spécifique n'est configuré
-      if ((company as any)?.closure_email_1) recipientEmails.push((company as any).closure_email_1.trim().toLowerCase())
-      if ((company as any)?.closure_email_2) recipientEmails.push((company as any).closure_email_2.trim().toLowerCase())
-      if ((company as any)?.closure_email_3) recipientEmails.push((company as any).closure_email_3.trim().toLowerCase())
-      if (company?.email) recipientEmails.push(company.email.trim().toLowerCase())
-      recipientEmails = Array.from(new Set(recipientEmails.filter(Boolean)))
 
       const newClosure: CashClosure = {
         id: `cloture-${Date.now()}`,
@@ -1875,76 +1883,120 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
             auteur: m.user_name || 'Caissier'
           }))
 
-        const res = await envoyerRapportCaisseMail({
-          companyId: currentCompanyId,
-          secteurId: currentSectorSlug,
-          caisseId: cashRegisterId || caisseActive?.id,
-          date: new Date(closedAt).toLocaleDateString('fr-BJ'),
-          heure: heureActuelle,
-          pdfBase64,
-          emails: recipientEmails.length > 0 ? recipientEmails : undefined,
-          metadata: {
-            nomCaissier: closedBy,
-            caissiere: closedBy,
-            fermePar: closedBy,
-            secteurNom: secteurActif?.nom || currentSectorSlug.toUpperCase(),
-            entreprise: company?.name || 'GESTIO 229',
-            caisseReference: caisseActive?.nom || `Caisse ${currentSectorSlug.toUpperCase()}`,
-            
-            // CA & Ventes
-            caDuJour: syn.caDuJour || caDuJour,
-            especesDuJour: finalEspecesJour,
-            momoDuJour: finalMomoJour,
-            ventesCredit: ventesCreditCloture,
-            nombreVentes: nbVentesCloture,
-            nombreArticles: nbArticlesCloture,
+        // 4. Fermeture locale immédiate de la caisse sans attendre le serveur SMTP
+        saveCaisseState('FERMEE', null, '', 0, 0)
+        setActiveSessionId(null)
+        setShowCloseModal(false)
+        setShowReportModal(false)
+        setClosingNotes('')
+        setEcartReason('')
+        setLastClosure({
+          fond_reel_especes: finalMontantConserve,
+          fond_reel_momo: finalSoldeTheoriqueMomo,
+          fond_especes_theorique: finalSoldeTheoriqueEsp,
+          fond_momo: finalSoldeTheoriqueMomo,
+          fond_initial: syn.fondInitialEspeces,
+          fond_initial_momo: syn.fondInitialMomo,
+        })
 
-            // Marge
-            margeBruteJour: margeBruteJour,
-            margePercent: (syn.caDuJour || caDuJour) > 0 ? Math.round((margeBruteJour / (syn.caDuJour || caDuJour)) * 100) : 0,
-            coutAchat: coutAchatEstimeCloture,
+        if (recipientEmails.length === 0) {
+          toast.success(
+            'Caisse clôturée avec succès !',
+            `Nouveaux fonds : ${fmt(finalSoldeTheoriqueEsp)} (Espèces) | MoMo : ${fmt(finalSoldeTheoriqueMomo)}. Aucun destinataire email configuré pour ce secteur.`
+          )
+        } else {
+          toast.success(
+            'Caisse clôturée ! Envoi du rapport en cours...',
+            `Nouveaux fonds : ${fmt(finalSoldeTheoriqueEsp)} (Espèces) | MoMo : ${fmt(finalSoldeTheoriqueMomo)}. Transmission PDF vers ${recipientEmails.length} destinataire(s) du secteur en arrière-plan.`
+          )
 
-            // Bilan Caisse Espèces
-            fondInitialEspeces: syn.fondInitialEspeces,
-            encaissementsEspeces: finalEspecesJour,
-            approvisionnementsEspeces: 0,
-            depensesEspeces: syn.depensesEspeces,
-            retraitsEspeces: syn.versementsEspeces || retraitsEspecesJour,
-            fondTheoriqueEspeces: finalSoldeTheoriqueEsp,
-            fondReelEspeces: finalMontantConserve,
-            ecartEspeces: 0,
+          // 5. Envoi SMTP asynchrone non bloquant en arrière-plan
+          const mailPayload = {
+            companyId: currentCompanyId,
+            secteurId: currentSectorSlug,
+            sectorSlug: currentSectorSlug,
+            siteId: activeSiteId,
+            caisseId: cashRegisterId || caisseActive?.id,
+            date: new Date(closedAt).toLocaleDateString('fr-BJ'),
+            heure: heureActuelle,
+            pdfBase64,
+            emails: recipientEmails,
+            metadata: {
+              nomCaissier: closedBy,
+              caissiere: closedBy,
+              fermePar: closedBy,
+              secteurNom: secteurActif?.nom || currentSectorSlug.toUpperCase(),
+              entreprise: company?.name || 'GESTIO 229',
+              caisseReference: caisseActive?.nom || `Caisse ${currentSectorSlug.toUpperCase()}`,
 
-            // Sorties & Solde
-            fondActuel: finalMontantConserve + finalSoldeTheoriqueMomo,
-            totalDepensesJour: syn.depensesEspeces + syn.depensesMomo,
-            depensesMomo: syn.depensesMomo,
-            depensesDetails: depensesDetailsListCloture,
-            totalRemboursementsJour: sumRemboursements,
-            remboursement: sumRemboursements,
-            remboursementsCount: repaymentsToday.length,
+              // CA & Ventes
+              caDuJour: syn.caDuJour || caDuJour,
+              especesDuJour: finalEspecesJour,
+              momoDuJour: finalMomoJour,
+              ventesCredit: ventesCreditCloture,
+              nombreVentes: nbVentesCloture,
+              nombreArticles: nbArticlesCloture,
 
-            // Créances
-            totalCreances: totalCreances,
-            nouvellesCreancesJour: ventesCreditCloture,
-            nombreDossiersCreances: clientsDebiteursList.length,
-            clientsDebiteurs: clientsDebiteursList.slice(0, 5),
-            reglementsCreancesCount: repaymentsToday.length,
+              // Marge
+              margeBruteJour: margeBruteJour,
+              margePercent: (syn.caDuJour || caDuJour) > 0 ? Math.round((margeBruteJour / (syn.caDuJour || caDuJour)) * 100) : 0,
+              coutAchat: coutAchatEstimeCloture,
 
-            // Produits & Contrôle
-            top5Produits: top5ProduitsJour,
-            nombreClientsServis: clientsServisCountCloture,
-            ventesAnnuleesCount: salesAnnuleesCloture.length,
-            ventesAnnuleesMontant: salesAnnuleesCloture.reduce((acc: number, s: any) => acc + (Number(s.total_amount) || 0), 0),
-            observations: opNotes || 'Clôture automatique validée'
+              // Bilan Caisse Espèces
+              fondInitialEspeces: syn.fondInitialEspeces,
+              encaissementsEspeces: finalEspecesJour,
+              approvisionnementsEspeces: 0,
+              depensesEspeces: syn.depensesEspeces,
+              retraitsEspeces: syn.versementsEspeces || retraitsEspecesJour,
+              fondTheoriqueEspeces: finalSoldeTheoriqueEsp,
+              fondReelEspeces: finalMontantConserve,
+              ecartEspeces: 0,
+
+              // Sorties & Solde
+              fondActuel: finalMontantConserve + finalSoldeTheoriqueMomo,
+              totalDepensesJour: syn.depensesEspeces + syn.depensesMomo,
+              depensesMomo: syn.depensesMomo,
+              depensesDetails: depensesDetailsListCloture,
+              totalRemboursementsJour: sumRemboursements,
+              remboursement: sumRemboursements,
+              remboursementsCount: repaymentsToday.length,
+
+              // Créances
+              totalCreances: totalCreances,
+              nouvellesCreancesJour: ventesCreditCloture,
+              nombreDossiersCreances: clientsDebiteursList.length,
+              clientsDebiteurs: clientsDebiteursList.slice(0, 5),
+              reglementsCreancesCount: repaymentsToday.length,
+
+              // Produits & Contrôle
+              top5Produits: top5ProduitsJour,
+              nombreClientsServis: clientsServisCountCloture,
+              ventesAnnuleesCount: salesAnnuleesCloture.length,
+              ventesAnnuleesMontant: salesAnnuleesCloture.reduce((acc: number, s: any) => acc + (Number(s.total_amount) || 0), 0),
+              observations: opNotes || 'Clôture automatique validée'
+            }
           }
-        })
 
-        const sentRecipients = res.recipients || recipientEmails
-        newClosure.email_status = 'ENVOYE'
-        newClosure.emailed_to = sentRecipients
-        setClosuresHistory((prev) => prev.map((c) => (c.id === newClosure.id ? { ...c, email_status: 'ENVOYE', emailed_to: sentRecipients } : c)))
-        
-        // 4. Fermeture locale de la caisse et réinitialisation UI
+          void envoyerRapportCaisseMail(mailPayload)
+            .then((res) => {
+              const sentRecipients = res.recipients || recipientEmails
+              setClosuresHistory((prev) => prev.map((c) => (c.id === newClosure.id ? { ...c, email_status: 'ENVOYE', emailed_to: sentRecipients } : c)))
+              toast.success(
+                'Rapport PDF transmis !',
+                `Transmis à ${sentRecipients.length} destinataire(s) du secteur (${sentRecipients.join(', ')}).`
+              )
+            })
+            .catch((mailErr: any) => {
+              console.warn('[sendRapportCaisse] Échec envoi asynchrone :', mailErr)
+              setClosuresHistory((prev) => prev.map((c) => (c.id === newClosure.id ? { ...c, email_status: 'ECHEC' } : c)))
+              toast.warning(
+                'Rapport en file d\'attente email',
+                `Clôture déjà validée. Incident SMTP (${mailErr?.message || 'Erreur réseau'}) — le rapport reste téléchargeable et réexpédiable.`
+              )
+            })
+        }
+      } catch (prepErr: any) {
+        console.warn('[sendRapportCaisse] Préparation PDF clôture :', prepErr)
         saveCaisseState('FERMEE', null, '', 0, 0)
         setActiveSessionId(null)
         setShowCloseModal(false)
@@ -1959,36 +2011,7 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
           fond_initial: syn.fondInitialEspeces,
           fond_initial_momo: syn.fondInitialMomo,
         })
-
-        toast.success(
-          'Caisse clôturée & Rapport envoyé !',
-          `Clôture validée. Nouveaux fonds : ${fmt(finalSoldeTheoriqueEsp)} (Espèces) | MoMo : ${fmt(finalSoldeTheoriqueMomo)}. Rapport PDF transmis à ${sentRecipients.length} destinataire(s) (${sentRecipients.join(', ')}).`
-        )
-      } catch (mailErr: any) {
-        console.warn('[sendRapportCaisse] Échec envoi direct :', mailErr)
-        newClosure.email_status = 'ECHEC'
-        setClosuresHistory((prev) => prev.map((c) => (c.id === newClosure.id ? { ...c, email_status: 'ECHEC' } : c)))
-        
-        // 4. Fermeture locale de la caisse même si l'envoi email a échoué
-        saveCaisseState('FERMEE', null, '', 0, 0)
-        setActiveSessionId(null)
-        setShowCloseModal(false)
-        setShowReportModal(false)
-        setClosingNotes('')
-        setEcartReason('')
-        setLastClosure({
-          fond_reel_especes: finalMontantConserve,
-          fond_reel_momo: finalSoldeTheoriqueMomo,
-          fond_especes_theorique: finalSoldeTheoriqueEsp,
-          fond_momo: finalSoldeTheoriqueMomo,
-          fond_initial: syn.fondInitialEspeces,
-          fond_initial_momo: syn.fondInitialMomo,
-        })
-
-        toast.warning(
-          'Caisse clôturée (Envoi du rapport en attente)',
-          `La caisse est clôturée et les fonds sont actualisés (${fmt(finalSoldeTheoriqueEsp)} Espèces / ${fmt(finalSoldeTheoriqueMomo)} MoMo). L'envoi automatique du rapport a rencontré un incident : ${mailErr?.message || 'Erreur réseau'}. Vous pouvez renvoyer le rapport à tout moment depuis l'historique sans refaire de clôture.`
-        )
+        toast.warning('Caisse clôturée', `Fonds actualisés (${fmt(finalSoldeTheoriqueEsp)} Espèces / ${fmt(finalSoldeTheoriqueMomo)} MoMo).`)
       }
 
       await loadCaisseData()
@@ -2253,6 +2276,8 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
       const res = await envoyerRapportCaisseMail({
         companyId: currentCompanyId,
         secteurId: currentSectorSlug,
+        sectorSlug: currentSectorSlug,
+        siteId: typeof window !== 'undefined' ? (localStorage.getItem('gestio229_active_site_id') || localStorage.getItem('gestio229_active_activity_id') || undefined) : undefined,
         caisseId: cashRegisterId || caisseActive?.id,
         date: new Date(activeReportClosure.closed_at).toLocaleDateString('fr-BJ'),
         heure: heureActuelle,
@@ -4738,6 +4763,10 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
         isOpen={showDestinatairesModal}
         onClose={() => setShowDestinatairesModal(false)}
         companyId={currentCompanyId}
+        siteId={typeof window !== 'undefined' ? (localStorage.getItem('gestio229_active_site_id') || localStorage.getItem('gestio229_active_activity_id') || undefined) : undefined}
+        sectorId={secteurActif?.id || currentSectorSlug}
+        sectorSlug={currentSectorSlug}
+        sectorName={secteurActif?.nom || currentSectorSlug.toUpperCase()}
         isAdmin={isAdminOrManager}
       />
     </div>

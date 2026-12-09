@@ -128,9 +128,13 @@ export const NewSupplierModal: React.FC<NewSupplierModalProps> = ({
       const trimmedPhone = form.phone.trim()
       const trimmedIfu = form.ifu_number.trim()
 
+      const orFilters = [`company_name.ilike.${trimmedName}`]
+      if (trimmedIfu) orFilters.push(`ifu_number.eq.${trimmedIfu}`)
       const { data: existingSuppliers } = await supabaseTenant('suppliers')
         .select('id, code, company_name, phone, ifu_number')
         .eq('is_active', true)
+        .or(orFilters.join(','))
+        .limit(10)
 
       const duplicate = (existingSuppliers || []).find((s: any) => {
         if (trimmedIfu && s.ifu_number && String(s.ifu_number).trim() === trimmedIfu) return true

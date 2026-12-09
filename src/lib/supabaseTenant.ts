@@ -587,7 +587,7 @@ export async function getNextSectorCode(
       query = query.eq('sector_slug', cleanSlug)
     }
 
-    const { data: rows } = await query
+    const { data: rows } = await query.order('created_at', { ascending: false }).limit(50)
 
     let maxNum = 0
     const regex = new RegExp(`^${cleanPrefix}-(\\d+)$`, 'i')
