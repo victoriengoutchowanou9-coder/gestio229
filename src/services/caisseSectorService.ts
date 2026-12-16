@@ -1786,6 +1786,7 @@ export async function getSectorCaisseClosures(
   const clean = cleanSectorSlug(sectorSlug)
   if (!companyId || !caisseId) return []
 
+  let baseClosures: any[] = []
   try {
     // 1. Chercher dans caisse_sessions fermées pour cette caisse exacte
     const { data: closedSessions, error: sessErr } = await supabase
@@ -1798,7 +1799,7 @@ export async function getSectorCaisseClosures(
       .limit(limit)
 
     if (!sessErr && closedSessions && closedSessions.length > 0) {
-      return closedSessions.map((cs: any) => ({
+      baseClosures = closedSessions.map((cs: any) => ({
         id: cs.id,
         closed_at: cs.date_fermeture || cs.updated_at || cs.date_ouverture,
         closed_by: cs.cloture_par || 'Caissier',
@@ -1811,32 +1812,91 @@ export async function getSectorCaisseClosures(
         notes: cs.notes_fermeture || 'Clôture archivée',
         status: 'CLOTURE_VALIDEE',
       }))
+    } else {
+      // 2. Fallback caisse_clotures filtré STRICTEMENT par caisse_id ET company_id
+      const { data: clotures } = await supabase
+        .from('caisse_clotures')
+        .select('*')
+        .eq('company_id', companyId)
+        .eq('caisse_id', caisseId)
+        .order('date_cloture', { ascending: false })
+        .limit(limit)
+
+      if (clotures && clotures.length > 0) {
+        baseClosures = clotures.map((cc: any) => ({
+          id: cc.id,
+          closed_at: cc.date_cloture || cc.created_at,
+          closed_by: cc.cloture_par || 'Caissier',
+          caisse_name: `Caisse ${clean.toUpperCase()}`,
+          fond_especes_theorique: Number(cc.fond_actuel_especes_apres) || 0,
+          fond_especes_physique: Number(cc.fond_actuel_especes_apres) || 0,
+          ecart_especes: 0,
+          fond_momo: Number(cc.fond_actuel_momo_apres) || 0,
+          total_fermeture: (Number(cc.fond_actuel_especes_apres) || 0) + (Number(cc.fond_actuel_momo_apres) || 0),
+          notes: cc.notes || 'Clôture archivée',
+          status: 'CLOTURE_VALIDEE',
+        }))
+      }
     }
 
-    // 2. Fallback caisse_clotures filtré STRICTEMENT par caisse_id ET company_id
-    const { data: clotures } = await supabase
-      .from('caisse_clotures')
-      .select('*')
-      .eq('company_id', companyId)
-      .eq('caisse_id', caisseId)
-      .order('date_cloture', { ascending: false })
-      .limit(limit)
+    if (baseClosures.length === 0) return []
 
-    if (clotures && clotures.length > 0) {
-      return clotures.map((cc: any) => ({
-        id: cc.id,
-        closed_at: cc.date_cloture || cc.created_at,
-        closed_by: cc.cloture_par || 'Caissier',
-        caisse_name: `Caisse ${clean.toUpperCase()}`,
-        fond_especes_theorique: Number(cc.fond_actuel_especes_apres) || 0,
-        fond_especes_physique: Number(cc.fond_actuel_especes_apres) || 0,
-        ecart_especes: 0,
-        fond_momo: Number(cc.fond_actuel_momo_apres) || 0,
-        total_fermeture: (Number(cc.fond_actuel_especes_apres) || 0) + (Number(cc.fond_actuel_momo_apres) || 0),
-        notes: cc.notes || 'Clôture archivée',
-        status: 'CLOTURE_VALIDEE',
-      }))
-    }
+    // 3. Hydrater chaque clôture avec l'état réel d'envoi depuis email_delivery_logs (isolé par entreprise & secteur)
+    try {
+      const { data: logs } = await supabase
+        .from('email_delivery_logs')
+        .select('id, recipient_email, status, error_message, created_at, sector_slug, caisse_id, metadata')
+        .eq('company_id', companyId)
+        .eq('email_type', 'cash_report')
+        .order('created_at', { ascending: false })
+        .limit(100)
+
+      if (Array.isArray(logs) && logs.length > 0) {
+        const sectorLogs = logs.filter((l: any) => {
+          const lSec = cleanSectorSlug(l.sector_slug || l.metadata?.sectorSlug || l.metadata?.secteurId || '')
+          return lSec === clean && (!l.caisse_id || l.caisse_id === caisseId)
+        })
+
+        return baseClosures.map((cl) => {
+          const closedTs = new Date(cl.closed_at).getTime()
+          const matchedLogs = sectorLogs.filter((l: any) => {
+            if (l.metadata?.clotureId && l.metadata.clotureId === cl.id) return true
+            const logTs = new Date(l.created_at).getTime()
+            return !isNaN(closedTs) && !isNaN(logTs) && Math.abs(logTs - closedTs) <= 180000
+          })
+
+          if (matchedLogs.length === 0) return cl
+
+          const hasSent = matchedLogs.some((l: any) => l.status === 'envoye')
+          const latest = matchedLogs[0]
+          const allRecipients = Array.from(
+            new Set(
+              matchedLogs.flatMap((l: any) => {
+                const arr = Array.isArray(l.metadata?.recipients)
+                  ? l.metadata.recipients
+                  : Array.isArray(l.metadata?.all_recipients)
+                  ? l.metadata.all_recipients
+                  : []
+                return [l.recipient_email, ...arr]
+              }).filter((e: any) => typeof e === 'string' && e.includes('@'))
+            )
+          )
+
+          return {
+            ...cl,
+            emailed_to: allRecipients,
+            email_status: hasSent
+              ? 'ENVOYE'
+              : latest.status === 'echec'
+              ? 'ECHEC'
+              : 'EN_ATTENTE',
+            email_error: hasSent ? undefined : (latest.error_message || latest.metadata?.diagnostic || undefined),
+          }
+        })
+      }
+    } catch (_) {}
+
+    return baseClosures
   } catch (err) {
     console.warn('[CAISSE-SERVICE] Erreur getSectorCaisseClosures:', err)
   }

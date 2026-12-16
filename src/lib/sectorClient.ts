@@ -13,6 +13,7 @@ import { ALL_SECTORS_CATALOG } from '../core/modules/moduleRegistry'
 const ACTIVE_SECTOR_KEY = 'gestio229_active_sector'
 const ACTIVE_ACTIVITY_ID_KEY = 'gestio229_active_activity_id'
 const ACTIVE_ACTIVITY_NAME_KEY = 'gestio229_active_activity_name'
+const ACTIVE_ACTIVITY_SECTOR_KEY = 'gestio229_active_activity_sector'
 
 /**
  * Récupère le slug officiel du sous-logiciel actuellement ouvert (toujours normalisé sans préfixe sec-)
@@ -28,9 +29,36 @@ export function getActiveSectorSlug(): string {
 export function setActiveSector(sectorSlug: string, activityId?: string, activityName?: string): void {
   const clean = canonicalSectorSlug(sectorSlug) || String(sectorSlug).toLowerCase().trim().replace(/^sec-/, '')
   localStorage.setItem(ACTIVE_SECTOR_KEY, clean)
-  if (activityId) localStorage.setItem(ACTIVE_ACTIVITY_ID_KEY, activityId)
+  if (activityId) {
+    localStorage.setItem(ACTIVE_ACTIVITY_ID_KEY, activityId)
+    localStorage.setItem(ACTIVE_ACTIVITY_SECTOR_KEY, clean)
+  } else {
+    const prevActSector = canonicalSectorSlug(localStorage.getItem(ACTIVE_ACTIVITY_SECTOR_KEY) || '')
+    if (prevActSector && prevActSector !== clean) {
+      localStorage.removeItem(ACTIVE_ACTIVITY_ID_KEY)
+      localStorage.removeItem(ACTIVE_ACTIVITY_NAME_KEY)
+      localStorage.removeItem(ACTIVE_ACTIVITY_SECTOR_KEY)
+    }
+  }
   if (activityName) localStorage.setItem(ACTIVE_ACTIVITY_NAME_KEY, activityName)
   window.dispatchEvent(new Event('sector_changed'))
+}
+
+/**
+ * Retourne le site_id / activity_id uniquement s'il appartient bien au secteur courant.
+ */
+export function getScopedSiteId(sectorSlug?: string): string | undefined {
+  if (typeof window === 'undefined' || !window.localStorage) return undefined
+  const explicitSite = localStorage.getItem('gestio229_active_site_id')
+  if (explicitSite) return explicitSite
+  const actId = localStorage.getItem(ACTIVE_ACTIVITY_ID_KEY)
+  if (!actId) return undefined
+  const targetClean = canonicalSectorSlug(sectorSlug || getActiveSectorSlug())
+  const actSector = canonicalSectorSlug(localStorage.getItem(ACTIVE_ACTIVITY_SECTOR_KEY) || '')
+  if (actSector && targetClean && actSector !== targetClean) {
+    return undefined
+  }
+  return actId
 }
 
 /**

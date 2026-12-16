@@ -22,6 +22,24 @@ function formatFCFA(n: number = 0): string {
   return `${Math.round(n || 0).toLocaleString('fr-FR').replace(/\s/g, ' ')} FCFA`
 }
 
+function canonicalSectorSlug(slug?: string | null): string {
+  if (!slug) return ''
+  const clean = String(slug).toLowerCase().trim().replace(/^sec-/, '')
+  if (clean === 'impression' || clean === 'imprimerie') return 'imprimerie'
+  if (clean === 'station' || clean === 'stationservice' || clean === 'station-service') return 'station-service'
+  if (clean === 'microfinance-tontine' || clean === 'tontine' || clean === 'microfinance') return 'microfinance'
+  if (clean === 'location' || clean === 'gestion-locative' || clean === 'gestion_locative' || clean === 'locatif' || clean === 'locative' || clean === 'immobilier') return 'immobilier'
+  if (clean === 'agro-business' || clean === 'agro' || clean === 'agrobusiness') return 'agrobusiness'
+  if (clean === 'bar-restaurant-maquis' || clean === 'bar-restaurant' || clean === 'bar_restaurant' || clean === 'bar' || clean === 'maquis' || clean === 'fast-food' || clean === 'fastfood' || clean === 'restaurant') return 'restaurant'
+  if (clean === 'brasserie' || clean === 'depot-boissons' || clean === 'depot_boissons' || clean === 'depot' || clean === 'boissons') return 'brasserie'
+  if (clean === 'poissonnerie' || clean === 'poissons' || clean === 'chambre-froide') return 'poissonnerie'
+  if (clean === 'cosmetique' || clean === 'cosmetiques') return 'cosmetiques'
+  if (clean === 'supermarche' || clean === 'superette' || clean === 'supermarche-alimentation' || clean === 'supermarché' || clean === 'supérette') return 'supermarche'
+  if (clean === 'boutique' || clean === 'commerce-general' || clean === 'general') return 'boutique'
+  if (clean === 'flotte-geolocalisation' || clean === 'flotte' || clean === 'geolocalisation' || clean === 'gps' || clean === 'geolocalisation-flotte' || clean === 'geoloc') return 'flotte-geolocalisation'
+  return clean
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   try {
     res.setHeader('Content-Type', 'application/json; charset=utf-8')
@@ -62,6 +80,139 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {})
+    const { testEmail, companyId, siteId, sectorId, sectorSlug } = body
+    const defaultRecipient = (process.env.SMTP_USER || process.env.SMTP_FROM_EMAIL || '').trim()
+    const targetEmail = (testEmail || defaultRecipient).trim()
+    const cleanTestSector = canonicalSectorSlug(sectorSlug || sectorId || '')
+
+    if (!targetEmail || !targetEmail.includes('@')) {
+      return res.status(400).json({
+        success: false,
+        error: 'Adresse email de test invalide. Veuillez renseigner un email valide (ex: direction@gestio229.com).',
+      })
+    }
+
+    const nowStr = new Date().toLocaleString('fr-BJ', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    })
+
+    const html = `
+<!DOCTYPE html>
+<html lang="fr">
+<head><meta charset="utf-8" /></head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #064e3b; margin: 0; padding: 32px 16px; color: #ffffff;">
+  <div style="max-width: 580px; margin: 0 auto; background: #ffffff; border-radius: 20px; overflow: hidden; color: #1e293b; box-shadow: 0 16px 36px rgba(0,0,0,0.4);">
+    <div style="background: linear-gradient(135deg, #059669 0%, #064e3b 100%); color: #ffffff; padding: 30px; text-align: center;">
+      <h1 style="margin: 0; font-size: 24px; font-weight: 900;">GESTIO 229 • Transmission Réussie</h1>
+      <p style="margin: 6px 0 0; font-size: 13px; color: #d1fae5;">Service d'acheminement des rapports de caisse</p>
+    </div>
+    <div style="padding: 28px; font-size: 14px; line-height: 1.6;">
+      <p style="font-size: 15px; margin-top: 0;">Bonjour,</p>
+      <p>Ce message confirme que votre canal d'envoi d'emails transactionnels est <strong>actif et opérationnel</strong>.</p>
+      <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px; margin: 20px 0;">
+        <p style="margin: 4px 0;"><strong>Canal :</strong> ${providerInfo.label}</p>
+        ${cleanTestSector ? `<p style="margin: 4px 0;"><strong>Secteur :</strong> ${cleanTestSector.toUpperCase()}</p>` : ''}
+        <p style="margin: 4px 0;"><strong>Destinataire :</strong> ${targetEmail}</p>
+        <p style="margin: 4px 0;"><strong>Date &amp; Heure :</strong> ${nowStr}</p>
+      </div>
+      <p style="color: #059669; font-weight: 700;">✅ Lors de chaque fermeture de caisse, le rapport PDF officiel sera transmis automatiquement à vos destinataires enregistrés.</p>
+    </div>
+    <div style="background: #f1f5f9; padding: 14px; text-align: center; font-size: 12px; color: #64748b;">
+      GESTIO 229 ERP • STANDARD DU BÉNIN • <a href="https://www.gestio229.com" style="color: #059669; font-weight: bold;">www.gestio229.com</a>
+    </div>
+  </div>
+</body>
+</html>
+    `.trim()
+
+    const text = `Test de connexion email GESTIO 229 réussi à ${nowStr} pour ${targetEmail}. Canal: ${providerInfo.label}`
+
+    try {
+      const sendResult = await sendTrackedEmail({
+        to: targetEmail,
+        subject: `🧪 Test de Connexion Email — GESTIO 229 (${nowStr})`,
+        html,
+        text,
+        emailType: 'test_email',
+        metadata: {
+          isTest: true,
+          triggered_at: nowStr,
+          channel: providerInfo.label,
+          companyId: companyId || undefined,
+          siteId: siteId || undefined,
+          sectorId: sectorId || cleanTestSector || undefined,
+          sectorSlug: cleanTestSector || undefined,
+        },
+      })
+
+      if (sendResult.success) {
+        return res.status(200).json({
+          success: true,
+          message: `Email de test transmis avec succès à ${targetEmail} via ${sendResult.providerLabel} !`,
+          provider: sendResult.provider,
+          providerLabel: sendResult.providerLabel,
+          messageId: sendResult.messageId,
+          targetEmail,
+        })
+      } else {
+        return res.status(200).json({
+          success: false,
+          error: sendResult.error || 'Échec de la transmission du message.',
+          diagnostic: sendResult.diagnostic,
+          providerLabel: sendResult.providerLabel,
+        })
+      }
+    } catch (err: any) {
+      console.error('[test-email] Erreur transmission :', err)
+      const diag = diagnoseEmailError(err)
+      return res.status(200).json({
+        success: false,
+        error: err?.message || 'Erreur lors de la transmission du message.',
+        diagnostic: diag.diagnostic,
+        code: diag.code,
+        providerLabel: getActiveEmailProviderInfo().label,
+      })
+    }
+  }
+
+  // ── ROUTE CRON RAPPORT CAISSE ──────────────────────────────────────────────
+  if (isCronRoute) {
+    if (req.query?.trigger !== 'cloture_validee') {
+      return res.status(200).json({
+        success: true,
+        disabled: true,
+        message: 'Envoi automatique programmé désactivé. Le rapport de caisse est envoyé lors de la clôture réelle.',
+      })
+    }
+  }
+
+  // Support GET pour diagnostic
+  if (req.method === 'GET') {
+    const providerInfo = getActiveEmailProviderInfo()
+    return res.status(200).json({
+      success: true,
+      service: 'send-rapport-pdf',
+      provider: providerInfo.provider,
+      label: providerInfo.label,
+      details: providerInfo.details,
+      isHttps: providerInfo.isHttps,
+      hasCredentials: providerInfo.provider !== 'unconfigured',
+    })
+  }
+
+  if (req.method !== 'POST') {
+    return res.status(405).json({ success: false, error: 'Méthode non autorisée. Utilisez POST.' })
+  }
+
+  const supabase = getSupabaseClient()
+
+  try {
+    const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {})
     const {
       companyId,
       secteurId,
@@ -75,12 +226,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       metadata = {},
     } = body
 
-    const cleanSectorSlug = String(rawSectorSlug || secteurId || metadata?.sectorSlug || '')
-      .toLowerCase()
-      .trim()
-      .replace(/^sec-/, '')
+    const cleanSectorSlug = canonicalSectorSlug(rawSectorSlug || secteurId || metadata?.sectorSlug || '')
     const cleanSectorId = String(secteurId || cleanSectorSlug || '').trim()
     const cleanSiteId = String(rawSiteId || metadata?.siteId || '').trim()
+    const explicitClotureId = String(body.clotureId || metadata?.clotureId || '').trim()
+    const isForceResend = Boolean(body.forceResend || metadata?.forceResend)
 
     if (!companyId || !cleanSectorSlug) {
       return res.status(400).json({
@@ -89,10 +239,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       })
     }
 
+    // Vérification obligatoire : le PDF doit avoir été généré avant l'envoi
+    const cleanPdfBase64 = typeof pdfBase64 === 'string'
+      ? pdfBase64.replace(/^data:[^;]+;base64,/, '').trim()
+      : ''
+    if (!cleanPdfBase64 || cleanPdfBase64.length < 100) {
+      return res.status(200).json({
+        success: false,
+        error: 'Le rapport PDF de caisse n\'a pas été généré ou est vide. Envoi annulé.',
+        diagnostic: 'La génération du document PDF est obligatoire avant toute transmission email.',
+      })
+    }
+
     // 1. Protection Anti-Doublons & Idempotence stricte par (companyId, siteId, sectorSlug)
     purgeRecentDispatches()
-    const idempotencyKey = String(body.clotureId || metadata.clotureId || `${companyId}_${cleanSiteId}_${cleanSectorSlug}_${date}_${metadata.caDuJour}_${metadata.fondActuel}`)
-    if (recentDispatches.has(idempotencyKey)) {
+    const idempotencyKey = explicitClotureId || `${companyId}_${cleanSiteId}_${cleanSectorSlug}_${date}_${metadata.caDuJour}_${metadata.fondActuel}`
+    if (!isForceResend && recentDispatches.has(idempotencyKey)) {
       const cached = recentDispatches.get(idempotencyKey)!
       console.log(`[send-rapport-pdf] Requête idempotente détectée pour ${idempotencyKey}, retour confirmation sans réexpédition.`)
       return res.status(200).json({
@@ -102,6 +264,28 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         messageId: cached.messageId,
         idempotent: true,
       })
+    }
+
+    if (!isForceResend && explicitClotureId) {
+      try {
+        const { data: existingSent } = await supabase
+          .from('email_delivery_logs')
+          .select('id, recipient_email')
+          .eq('company_id', companyId)
+          .eq('sector_slug', cleanSectorSlug)
+          .eq('status', 'envoye')
+          .contains('metadata', { clotureId: explicitClotureId })
+          .limit(20)
+        if (existingSent && existingSent.length > 0) {
+          const prevRecipients = Array.from(new Set(existingSent.map((r: any) => r.recipient_email).filter(Boolean)))
+          return res.status(200).json({
+            success: true,
+            message: `Rapport déjà transmis avec succès à ${prevRecipients.length} destinataire(s).`,
+            recipients: prevRecipients,
+            idempotent: true,
+          })
+        }
+      } catch (_) {}
     }
 
     // 2. VÉRIFICATION SERVEUR STRICTE : Charger uniquement les destinataires actifs de (company_id, site_id, sector_id)
@@ -122,7 +306,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           const isAct = (d.is_active ?? d.actif) !== false
           if (!isAct || d.company_id !== companyId) return
 
-          const dSlug = String(d.sector_slug || d.sector_id || '').toLowerCase().trim().replace(/^sec-/, '')
+          const dSlug = canonicalSectorSlug(d.sector_slug || d.sector_id || '')
           const dSecId = String(d.sector_id || '').trim()
           const matchesSector = Boolean(
             (dSlug && dSlug === cleanSectorSlug) ||
@@ -180,11 +364,29 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     if (targetEmails.length === 0) {
+      const noDestError = rejectedEmails.length > 0
+        ? 'Envoi bloqué : aucun destinataire autorisé pour ce secteur et ce site.'
+        : `Aucun destinataire actif configuré pour le secteur ${cleanSectorSlug.toUpperCase()}.`
+      try {
+        await supabase.from('email_delivery_logs').insert({
+          company_id: companyId,
+          site_id: cleanSiteId || null,
+          sector_id: cleanSectorId,
+          sector_slug: cleanSectorSlug,
+          caisse_id: caisseId || null,
+          recipient_email: rejectedEmails[0] || 'aucun-destinataire',
+          email_type: 'cash_report',
+          status: 'echec',
+          provider: 'validation',
+          subject: `Fermeture de Caisse - ${cleanSectorSlug.toUpperCase()}`,
+          error_message: noDestError,
+          metadata: { companyId, siteId: cleanSiteId || null, sectorSlug: cleanSectorSlug, clotureId: explicitClotureId || null, rejectedEmails },
+        })
+      } catch (_) {}
+
       return res.status(200).json({
         success: false,
-        error: rejectedEmails.length > 0
-          ? 'Envoi bloqué : aucun destinataire autorisé pour ce secteur et ce site.'
-          : `Aucun destinataire actif configuré pour le secteur ${cleanSectorSlug.toUpperCase()}.`,
+        error: noDestError,
         diagnostic: 'Veuillez enregistrer au moins une adresse email active dans "Destinataires du Rapport de Caisse" pour ce secteur précis.',
         rejectedEmails,
       })
@@ -851,14 +1053,13 @@ Plateforme GESTIO 229 ERP • www.gestio229.com
     const cleanSectorFileName = (secteur || 'Caisse').replace(/[^a-zA-Z0-9]/g, '_')
     const fileName = `Fermeture_Caisse_${cleanSectorFileName}_${String(dateFormatted).replace(/\//g, '-')}.pdf`
 
-    const attachments: Array<{ filename: string; content: string; contentType?: string }> = []
-    if (pdfBase64) {
-      attachments.push({
+    const attachments: Array<{ filename: string; content: string; contentType?: string }> = [
+      {
         filename: fileName,
-        content: pdfBase64,
+        content: cleanPdfBase64,
         contentType: 'application/pdf',
-      })
-    }
+      },
+    ]
 
     const subject = `🏪 Fermeture de Caisse - ${secteur} - ${dateFormatted}`
 
@@ -877,6 +1078,7 @@ Plateforme GESTIO 229 ERP • www.gestio229.com
         sectorSlug: cleanSectorSlug,
         secteurId: cleanSectorSlug,
         caisseId,
+        clotureId: explicitClotureId || idempotencyKey,
         dateFormatted,
         heureFormatted,
         ca,
@@ -903,6 +1105,7 @@ Plateforme GESTIO 229 ERP • www.gestio229.com
         messageId: sendResult.messageId,
         provider: sendResult.provider,
         providerLabel: sendResult.providerLabel,
+        logId: sendResult.logId,
       })
     } else {
       try {
@@ -930,14 +1133,7 @@ Plateforme GESTIO 229 ERP • www.gestio229.com
         diagnostic: sendResult.diagnostic || 'Envoi placé en file de reprise automatique.',
         recipients: targetEmails,
         providerLabel: sendResult.providerLabel,
-      })
-    } else {
-      return res.status(200).json({
-        success: false,
-        error: sendResult.error || 'Erreur lors de l\'envoi du rapport de caisse.',
-        diagnostic: sendResult.diagnostic || 'Vérifiez la configuration SMTP dans Vercel.',
-        recipients: targetEmails,
-        providerLabel: sendResult.providerLabel,
+        logId: sendResult.logId,
       })
     }
   } catch (err: any) {

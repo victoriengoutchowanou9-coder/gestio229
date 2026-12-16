@@ -4,7 +4,7 @@
 // =============================================================================
 
 import { supabase } from '../lib/supabase'
-import { canonicalSectorSlug, getActiveSectorSlug } from '../lib/sectorClient'
+import { canonicalSectorSlug, getActiveSectorSlug, getScopedSiteId } from '../lib/sectorClient'
 
 export interface RecipientScope {
   companyId?: string | null
@@ -41,6 +41,7 @@ export interface EmailDeliveryItem {
   created_at: string
   error_message?: string
   subject?: string
+  metadata?: Record<string, any>
 }
 
 export interface ActiveProviderStatus {
@@ -81,12 +82,6 @@ export function resolveActiveRecipientScope(
         localStorage.getItem('secteur_actif_slug') ||
         ''
     }
-    if (!rawSiteId) {
-      rawSiteId =
-        localStorage.getItem('gestio229_active_site_id') ||
-        localStorage.getItem('gestio229_active_activity_id') ||
-        'default'
-    }
     if (!rawSectorId) {
       rawSectorId =
         localStorage.getItem('secteur_actif_id') ||
@@ -102,6 +97,9 @@ export function resolveActiveRecipientScope(
   }
 
   const cleanSlug = canonicalSectorSlug(rawSlug) || String(rawSlug || 'boutique').toLowerCase().trim().replace(/^sec-/, '') || 'boutique'
+  if (!rawSiteId) {
+    rawSiteId = getScopedSiteId(cleanSlug) || 'default'
+  }
   const cleanSiteId = String(rawSiteId || 'default').trim() || 'default'
   const cleanSectorId = String(rawSectorId || cleanSlug).trim() || cleanSlug
   const cacheKey = `destinataires_${companyId}_${cleanSiteId}_${cleanSlug}`
@@ -204,15 +202,12 @@ export async function getDestinatairesRapport(
   }
 
   try {
-    let query = supabase
+    const { data, error } = await supabase
       .from('parametres_destinataires')
       .select('id, company_id, site_id, sector_id, sector_slug, email, nom, actif, is_active, created_at, updated_at')
       .eq('company_id', companyId)
-      .or(`sector_slug.eq.${ctx.sectorSlug},sector_id.eq.${ctx.sectorSlug},sector_id.eq.${ctx.sectorId}`)
       .order('created_at', { ascending: false })
       .limit(100)
-
-    const { data, error } = await query
 
     if (!error && Array.isArray(data)) {
       const isolated = data
@@ -238,9 +233,10 @@ export async function getDestinatairesRapport(
  */
 export async function getDestinatairesActifs(
   companyId: string,
-  scope?: RecipientScope
+  scope?: RecipientScope,
+  forceRefresh: boolean = false
 ): Promise<DestinataireRapport[]> {
-  const all = await getDestinatairesRapport(companyId, scope)
+  const all = await getDestinatairesRapport(companyId, scope, forceRefresh)
   return all.filter((d) => d.actif !== false && d.is_active !== false)
 }
 
@@ -455,7 +451,8 @@ export async function testEmailConnection(
 }> {
   try {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
-    const timer = controller ? setTimeout(() => controller.abort(), 12000) : null
+    const timer = controller ? setTimeout(() => controller.abort(), 25000) : null
+    const resolved = scope?.companyId ? resolveActiveRecipientScope(scope.companyId, scope) : null
 
     const response = await fetch('/api/test-email', {
       method: 'POST',
@@ -463,10 +460,10 @@ export async function testEmailConnection(
       signal: controller?.signal,
       body: JSON.stringify({
         testEmail: targetEmail.trim(),
-        companyId: scope?.companyId || undefined,
-        siteId: scope?.siteId || undefined,
-        sectorId: scope?.sectorId || scope?.sectorSlug || undefined,
-        sectorSlug: scope?.sectorSlug || undefined,
+        companyId: resolved?.companyId || scope?.companyId || undefined,
+        siteId: resolved?.siteId || scope?.siteId || undefined,
+        sectorId: resolved?.sectorId || scope?.sectorId || scope?.sectorSlug || undefined,
+        sectorSlug: resolved?.sectorSlug || scope?.sectorSlug || undefined,
       }),
     })
     if (timer) clearTimeout(timer)
@@ -503,10 +500,10 @@ export async function testEmailConnection(
     return {
       success: false,
       message: isAbort
-        ? 'Délai dépassé (> 12s) lors de l\'appel SMTP.'
+        ? 'Délai dépassé (> 25s) lors de l\'appel SMTP.'
         : (err?.message || 'Erreur réseau lors de l\'appel de test.'),
       diagnostic: isAbort
-        ? 'Le serveur SMTP met trop de temps à répondre (timeout client 12s).'
+        ? 'Le serveur SMTP met trop de temps à répondre (timeout client 25s).'
         : ('Détails retournés : ' + (err?.message?.slice(0, 200) || 'Impossible de joindre le serveur API.')),
     }
   }
@@ -530,7 +527,7 @@ export async function getEmailDeliveryHistory(
       .select('id, company_id, site_id, sector_id, sector_slug, recipient_email, email_type, status, provider, created_at, error_message, subject, metadata')
       .eq('company_id', companyId)
       .order('created_at', { ascending: false })
-      .limit(30)
+      .limit(50)
 
     if (!logErr && Array.isArray(logs)) {
       const scopedLogs = logs.filter((l: any) => {
@@ -541,7 +538,11 @@ export async function getEmailDeliveryHistory(
         return true
       })
       if (scopedLogs.length > 0) {
-        return scopedLogs.slice(0, 15) as EmailDeliveryItem[]
+        return scopedLogs.slice(0, 25).map((l: any) => ({
+          ...l,
+          sector_slug: canonicalSectorSlug(l.sector_slug || l.sector_id || ctx.sectorSlug),
+          error_message: l.error_message || l.metadata?.diagnostic || undefined,
+        })) as EmailDeliveryItem[]
       }
     }
   } catch (_) {}
@@ -554,7 +555,7 @@ export async function getEmailDeliveryHistory(
       .eq('company_id', companyId)
       .in('action', ['EMAIL_SENT_SUCCESS', 'EMAIL_SENT_FAILURE', 'EMAIL_DISPATCH_REQUESTED'])
       .order('created_at', { ascending: false })
-      .limit(20)
+      .limit(25)
 
     if (!auditErr && Array.isArray(audit) && audit.length > 0) {
       audit.forEach((a: any) => {
@@ -573,14 +574,14 @@ export async function getEmailDeliveryHistory(
           sector_slug: aSlug,
           recipient_email: Array.isArray(det.recipients) ? det.recipients.join(', ') : (det.recipient || 'Destinataire'),
           email_type: det.type || 'Rapport de caisse',
-          status: isSuccess ? 'envoye' : 'echec',
+          status: isSuccess ? 'envoye' : (a.action === 'EMAIL_DISPATCH_REQUESTED' ? 'en_attente' : 'echec'),
           provider: det.provider || 'cloud_email',
           created_at: a.created_at,
           error_message: det.error || det.diagnostic,
           subject: det.subject,
         })
       })
-      return items.slice(0, 15)
+      return items.slice(0, 20)
     }
   } catch (_) {}
 

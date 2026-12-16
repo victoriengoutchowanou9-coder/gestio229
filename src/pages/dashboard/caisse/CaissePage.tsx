@@ -22,7 +22,7 @@ import { useAuthStore } from '../../../store/authStore'
 import { useUIStore } from '../../../store/uiStore'
 import { useTenant } from '../../../hooks/useTenant'
 import { getActiveCaisse } from '../../../lib/supabaseTenant'
-import { getActiveSectorSlug, filterItemsForSector } from '../../../lib/sectorClient'
+import { getActiveSectorSlug, filterItemsForSector, getScopedSiteId } from '../../../lib/sectorClient'
 import { AdjustFundsModal, WithdrawalRequestModal, ModalPortal } from '../../../components/modals'
 import { DestinatairesReportModal } from '../../../components/caisse/DestinatairesReportModal'
 import { getDestinatairesActifs } from '../../../services/destinatairesReportService'
@@ -132,6 +132,7 @@ interface CashClosure {
   status: 'CLOTURE_VALIDEE'
   emailed_to?: string[]
   email_status?: 'ENVOYE' | 'EN_ATTENTE' | 'ECHEC'
+  email_error?: string
 }
 
 export interface CaissePageProps {
@@ -1710,9 +1711,7 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
       const finalMomoJour = syn.entreesMomo
 
       // 2. Destinataires actifs configurés STRICTEMENT pour ce secteur & ce site
-      const activeSiteId = typeof window !== 'undefined'
-        ? (localStorage.getItem('gestio229_active_site_id') || localStorage.getItem('gestio229_active_activity_id') || undefined)
-        : undefined
+      const activeSiteId = getScopedSiteId(currentSectorSlug)
       const recipientScope = {
         companyId: currentCompanyId,
         siteId: activeSiteId,
@@ -1722,12 +1721,13 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
       }
       let recipientEmails: string[] = []
       try {
-        const destActifs = await getDestinatairesActifs(currentCompanyId, recipientScope)
+        const destActifs = await getDestinatairesActifs(currentCompanyId, recipientScope, true)
         recipientEmails = Array.from(new Set(destActifs.map((d) => d.email.trim().toLowerCase()).filter(Boolean)))
       } catch (_) {}
 
+      const closureRefId = activeSessionId || `cloture-${Date.now()}`
       const newClosure: CashClosure = {
-        id: `cloture-${Date.now()}`,
+        id: closureRefId,
         closed_at: closedAt,
         closed_by: closedBy,
         caisse_name: caisseActive?.nom || `Caisse ${currentSectorSlug.toUpperCase()}`,
@@ -1741,7 +1741,8 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
         notes: opNotes || 'Clôture automatique validée',
         status: 'CLOTURE_VALIDEE',
         emailed_to: recipientEmails,
-        email_status: 'EN_ATTENTE'
+        email_status: recipientEmails.length === 0 ? 'ECHEC' : 'EN_ATTENTE',
+        email_error: recipientEmails.length === 0 ? 'Aucun destinataire email actif configuré pour ce secteur.' : undefined,
       }
 
       setClosuresHistory([newClosure, ...closuresHistory])
@@ -1917,6 +1918,7 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
             sectorSlug: currentSectorSlug,
             siteId: activeSiteId,
             caisseId: cashRegisterId || caisseActive?.id,
+            clotureId: closureRefId,
             date: new Date(closedAt).toLocaleDateString('fr-BJ'),
             heure: heureActuelle,
             pdfBase64,
@@ -1980,18 +1982,41 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
           void envoyerRapportCaisseMail(mailPayload)
             .then((res) => {
               const sentRecipients = res.recipients || recipientEmails
-              setClosuresHistory((prev) => prev.map((c) => (c.id === newClosure.id ? { ...c, email_status: 'ENVOYE', emailed_to: sentRecipients } : c)))
+              setClosuresHistory((prev) =>
+                prev.map((c, idx) =>
+                  c.id === closureRefId || idx === 0
+                    ? { ...c, email_status: 'ENVOYE', emailed_to: sentRecipients, email_error: undefined }
+                    : c
+                )
+              )
+              setActiveReportClosure((prev) =>
+                prev && (prev.id === closureRefId || prev.closed_at === closedAt)
+                  ? { ...prev, email_status: 'ENVOYE', emailed_to: sentRecipients, email_error: undefined }
+                  : prev
+              )
               toast.success(
                 'Rapport PDF transmis !',
                 `Transmis à ${sentRecipients.length} destinataire(s) du secteur (${sentRecipients.join(', ')}).`
               )
             })
             .catch((mailErr: any) => {
-              console.warn('[sendRapportCaisse] Échec envoi asynchrone :', mailErr)
-              setClosuresHistory((prev) => prev.map((c) => (c.id === newClosure.id ? { ...c, email_status: 'ECHEC' } : c)))
-              toast.warning(
-                'Rapport en file d\'attente email',
-                `Clôture déjà validée. Incident SMTP (${mailErr?.message || 'Erreur réseau'}) — le rapport reste téléchargeable et réexpédiable.`
+              const errMsg = mailErr?.message || 'Erreur de connexion au serveur email'
+              console.error('[sendRapportCaisse] Échec envoi asynchrone :', mailErr)
+              setClosuresHistory((prev) =>
+                prev.map((c, idx) =>
+                  c.id === closureRefId || idx === 0
+                    ? { ...c, email_status: 'ECHEC', email_error: errMsg }
+                    : c
+                )
+              )
+              setActiveReportClosure((prev) =>
+                prev && (prev.id === closureRefId || prev.closed_at === closedAt)
+                  ? { ...prev, email_status: 'ECHEC', email_error: errMsg }
+                  : prev
+              )
+              toast.error(
+                'Échec d\'envoi du rapport par email',
+                `Clôture validée, mais l'envoi email a échoué : ${errMsg}. Cliquez sur « Renvoyer » dans l'historique pour réessayer sans recréer de clôture.`
               )
             })
         }
@@ -2139,11 +2164,29 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
   }
 
 
-  // ─── Envoi du Rapport par Email avec PDF joint (API Brevo Backend) ───────────
-  const handleSendReportByEmail = async () => {
-    if (!activeReportClosure) return
-    const emailCible = customReportEmail.trim()
-    const allEmails = [...(activeReportClosure.emailed_to || [])]
+  // ─── Envoi / Renvoi du Rapport par Email avec PDF joint ────────────────────
+  const handleSendReportByEmail = async (closureOverride?: CashClosure) => {
+    const targetClosure = closureOverride || activeReportClosure
+    if (!targetClosure) return
+
+    setActiveReportClosure(targetClosure)
+    const activeSiteId = getScopedSiteId(currentSectorSlug)
+    const recipientScope = {
+      companyId: currentCompanyId,
+      siteId: activeSiteId,
+      sectorId: secteurActif?.id || currentSectorSlug,
+      sectorSlug: currentSectorSlug,
+      sectorName: secteurActif?.nom || currentSectorSlug.toUpperCase(),
+    }
+
+    const emailCible = customReportEmail.trim().toLowerCase()
+    let allEmails = [...(targetClosure.emailed_to || [])]
+    if (allEmails.length === 0) {
+      try {
+        const destActifs = await getDestinatairesActifs(currentCompanyId, recipientScope, true)
+        allEmails = Array.from(new Set(destActifs.map((d) => d.email.trim().toLowerCase()).filter(Boolean)))
+      } catch (_) {}
+    }
     if (emailCible && !allEmails.includes(emailCible)) {
       allEmails.push(emailCible)
     }
@@ -2164,32 +2207,32 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
           slug: currentSectorSlug
         },
         caisse: {
-          nom: activeReportClosure.caisse_name || caisseActive?.nom || `Caisse ${currentSectorSlug.toUpperCase()}`,
+          nom: targetClosure.caisse_name || caisseActive?.nom || `Caisse ${currentSectorSlug.toUpperCase()}`,
           id: cashRegisterId || caisseActive?.id
         },
         session: {
-          id: activeReportClosure.id,
-          dateCloture: activeReportClosure.closed_at,
-          fermePar: activeReportClosure.closed_by
+          id: targetClosure.id,
+          dateCloture: targetClosure.closed_at,
+          fermePar: targetClosure.closed_by
         },
         user: {
-          nom: activeReportClosure.closed_by || user?.full_name || 'Caissier'
+          nom: targetClosure.closed_by || user?.full_name || 'Caissier'
         },
-        date: activeReportClosure.closed_at,
+        date: targetClosure.closed_at,
         heure: heureActuelle,
         synthese: {
           fondInitialEspeces: fondInitialEspeces,
           encaissementsEspeces: especesDuJour,
           depensesEspeces: sumDepensesEspeces,
-          fondTheoriqueEspeces: activeReportClosure.fond_especes_theorique,
-          fondTheoriqueMomo: activeReportClosure.fond_momo,
-          fondReelEspeces: activeReportClosure.fond_especes_physique,
-          fondReelMomo: activeReportClosure.fond_momo,
-          ecartEspeces: activeReportClosure.ecart_especes,
+          fondTheoriqueEspeces: targetClosure.fond_especes_theorique,
+          fondTheoriqueMomo: targetClosure.fond_momo,
+          fondReelEspeces: targetClosure.fond_especes_physique,
+          fondReelMomo: targetClosure.fond_momo,
+          ecartEspeces: targetClosure.ecart_especes,
           ecartMomo: 0,
           caDuJour: caDuJour,
           especesDuJour: especesDuJour,
-          momoDuJour: momoDuJour || activeReportClosure.fond_momo,
+          momoDuJour: momoDuJour || targetClosure.fond_momo,
           fondActuel: fondActuelEspeces + fondActuelMomo,
           fondActuelEspeces: fondActuelEspeces,
           fondActuelMomo: fondActuelMomo,
@@ -2208,14 +2251,14 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
           motif: m.motif,
           reference: m.reference
         })),
-        notes: activeReportClosure.notes
+        notes: targetClosure.notes
       }
 
-      // 1. Générer le PDF avec les 12 sections obligatoires
+      // 1. Générer le PDF complet avant envoi
       const { blob } = genererRapportCaissePDF(donneesPDF, { save: false })
       const pdfBase64 = await blobToBase64(blob)
 
-      // 2. Transmettre au backend /api/send-rapport-pdf (Gmail SMTP)
+      // 2. Transmettre au backend /api/send-rapport-pdf
       const nbVentesMan = salesToday.filter((s: any) => s.status !== 'CANCELLED' && s.status !== 'annule').length
       const nbArticlesMan = salesToday.reduce((acc: number, s: any) => {
         if (s.status === 'CANCELLED' || s.status === 'annule') return acc
@@ -2277,36 +2320,38 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
         companyId: currentCompanyId,
         secteurId: currentSectorSlug,
         sectorSlug: currentSectorSlug,
-        siteId: typeof window !== 'undefined' ? (localStorage.getItem('gestio229_active_site_id') || localStorage.getItem('gestio229_active_activity_id') || undefined) : undefined,
+        siteId: activeSiteId,
         caisseId: cashRegisterId || caisseActive?.id,
-        date: new Date(activeReportClosure.closed_at).toLocaleDateString('fr-BJ'),
+        clotureId: targetClosure.id,
+        forceResend: true,
+        date: new Date(targetClosure.closed_at).toLocaleDateString('fr-BJ'),
         heure: heureActuelle,
         pdfBase64,
         emails: allEmails.length > 0 ? allEmails : undefined,
         metadata: {
-          nomCaissier: activeReportClosure.closed_by || user?.full_name || 'Caissier',
-          caissiere: activeReportClosure.closed_by || user?.full_name || 'Caissier',
-          fermePar: activeReportClosure.closed_by || user?.full_name || 'Caissier',
+          nomCaissier: targetClosure.closed_by || user?.full_name || 'Caissier',
+          caissiere: targetClosure.closed_by || user?.full_name || 'Caissier',
+          fermePar: targetClosure.closed_by || user?.full_name || 'Caissier',
           secteurNom: secteurActif?.nom || currentSectorSlug.toUpperCase(),
           entreprise: company?.name || 'GESTIO 229',
-          caisseReference: caisseActive?.nom || activeReportClosure.caisse_name || `Caisse ${currentSectorSlug.toUpperCase()}`,
+          caisseReference: caisseActive?.nom || targetClosure.caisse_name || `Caisse ${currentSectorSlug.toUpperCase()}`,
           caDuJour: caDuJour,
           especesDuJour: especesDuJour,
-          momoDuJour: momoDuJour || activeReportClosure.fond_momo,
+          momoDuJour: momoDuJour || targetClosure.fond_momo,
           ventesCredit: ventesCreditMan,
           nombreVentes: nbVentesMan,
           nombreArticles: nbArticlesMan,
           margeBruteJour: margeBruteJour,
           margePercent: caDuJour > 0 ? Math.round((margeBruteJour / caDuJour) * 100) : 0,
           coutAchat: coutAchatEstimeMan,
-          fondInitialEspeces: activeReportClosure.fond_especes_theorique,
+          fondInitialEspeces: targetClosure.fond_especes_theorique,
           encaissementsEspeces: especesDuJour,
           approvisionnementsEspeces: 0,
           depensesEspeces: sumDepensesEspeces,
           retraitsEspeces: retraitsEspecesJour,
-          fondTheoriqueEspeces: activeReportClosure.fond_especes_theorique,
-          fondReelEspeces: activeReportClosure.fond_especes_physique,
-          ecartEspeces: activeReportClosure.ecart_especes,
+          fondTheoriqueEspeces: targetClosure.fond_especes_theorique,
+          fondReelEspeces: targetClosure.fond_especes_physique,
+          ecartEspeces: targetClosure.ecart_especes,
           fondActuel: fondActuelEspeces + fondActuelMomo,
           totalDepensesJour: sumDepensesEspeces + depensesMomoJour,
           depensesMomo: depensesMomoJour,
@@ -2323,25 +2368,40 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
           nombreClientsServis: clientsServisCountMan,
           ventesAnnuleesCount: salesAnnuleesMan.length,
           ventesAnnuleesMontant: salesAnnuleesMan.reduce((acc: number, s: any) => acc + (Number(s.total_amount) || 0), 0),
-          observations: activeReportClosure.notes || ''
+          observations: targetClosure.notes || ''
         }
       })
 
-      const updatedEmails = Array.from(new Set([...allEmails, ...(res.recipients || [])]))
-      const updated = {
-        ...activeReportClosure,
-        emailed_to: updatedEmails
+      const updatedEmails = Array.from(new Set([...(res.recipients || []), ...allEmails]))
+      const updated: CashClosure = {
+        ...targetClosure,
+        emailed_to: updatedEmails,
+        email_status: 'ENVOYE',
+        email_error: undefined,
       }
       setActiveReportClosure(updated)
+      setClosuresHistory((prev) =>
+        prev.map((c) => (c.id === targetClosure.id ? updated : c))
+      )
       setCustomReportEmail('')
 
       toast.success(
         'Rapport envoyé avec succès !',
-        `Rapport envoyé à ${updatedEmails.length} destinataire(s) (${updatedEmails.join(', ')}) via Gmail SMTP.`
+        `Rapport envoyé à ${updatedEmails.length} destinataire(s) (${updatedEmails.join(', ')}) via ${res.providerLabel || 'SMTP'}.`
       )
     } catch (err: any) {
+      const errMsg = err?.message || 'Échec de l\'envoi du rapport par email.'
       console.error('Erreur envoi rapport email:', err)
-      toast.error('Erreur transmission', err?.message || 'Échec de l\'envoi du rapport par email.')
+      const failedClosure: CashClosure = {
+        ...targetClosure,
+        email_status: 'ECHEC',
+        email_error: errMsg,
+      }
+      setActiveReportClosure(failedClosure)
+      setClosuresHistory((prev) =>
+        prev.map((c) => (c.id === targetClosure.id ? failedClosure : c))
+      )
+      toast.error('Erreur transmission email', errMsg)
     } finally {
       setIsSendingReportMail(false)
     }
@@ -4345,30 +4405,49 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
                           <span>Envoyé ({cl.emailed_to?.length || 1})</span>
                         </span>
                       ) : cl.email_status === 'ECHEC' ? (
+                        <div className="flex flex-col items-center justify-center gap-1">
+                          <div className="flex items-center justify-center gap-1.5">
+                            <span
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800"
+                              title={cl.email_error || 'Échec de transmission email'}
+                            >
+                              <AlertCircle className="w-3 h-3 text-rose-600" />
+                              <span>Échec</span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleSendReportByEmail(cl)}
+                              disabled={isSendingReportMail}
+                              className="px-2 py-0.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded text-[10px] font-bold flex items-center gap-1 shadow-sm transition disabled:opacity-50 cursor-pointer"
+                              title="Relancer l'envoi du rapport par email sans refaire la clôture"
+                            >
+                              <Send className="w-2.5 h-2.5" />
+                              <span>Renvoyer</span>
+                            </button>
+                          </div>
+                          {cl.email_error && (
+                            <span className="text-[9px] text-rose-600 max-w-[180px] truncate" title={cl.email_error}>
+                              {cl.email_error}
+                            </span>
+                          )}
+                        </div>
+                      ) : (
                         <div className="flex items-center justify-center gap-1.5">
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800">
-                            <AlertCircle className="w-3 h-3 text-rose-600" />
-                            <span>Échec</span>
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
+                            <Clock className="w-3 h-3 text-amber-600" />
+                            <span>En attente</span>
                           </span>
                           <button
                             type="button"
-                            onClick={() => {
-                              setActiveReportClosure(cl)
-                              handleSendReportByEmail()
-                            }}
+                            onClick={() => handleSendReportByEmail(cl)}
                             disabled={isSendingReportMail}
-                            className="px-2 py-0.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded text-[10px] font-bold flex items-center gap-1 shadow-sm transition disabled:opacity-50 cursor-pointer"
-                            title="Relancer l'envoi du rapport par email sans refaire la clôture"
+                            className="px-2 py-0.5 bg-slate-700 hover:bg-slate-800 text-white rounded text-[10px] font-bold flex items-center gap-1 shadow-sm transition disabled:opacity-50 cursor-pointer"
+                            title="Envoyer / renvoyer le rapport par email sans refaire la clôture"
                           >
                             <Send className="w-2.5 h-2.5" />
-                            <span>Renvoyer</span>
+                            <span>Envoyer</span>
                           </button>
                         </div>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
-                          <Clock className="w-3 h-3 text-amber-600" />
-                          <span>En attente</span>
-                        </span>
                       )}
                     </td>
                     <td className="p-3.5 text-center font-sans">
@@ -4596,7 +4675,7 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
                 {/* Bouton de renvoi manuel du rapport PDF */}
                 <button
                   type="button"
-                  onClick={handleSendReportByEmail}
+                  onClick={() => handleSendReportByEmail()}
                   disabled={isSendingReportMail}
                   className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1 shadow-sm transition disabled:opacity-50"
                   title="Renvoyer le rapport complet avec PDF joint aux destinataires enregistrés (Gmail SMTP)"
@@ -4701,6 +4780,17 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
                 )}
               </div>
 
+              {activeReportClosure.email_status === 'ECHEC' && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-[11px] flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">Échec de la dernière tentative d'envoi :</p>
+                    <p>{activeReportClosure.email_error || 'Erreur SMTP ou réseau.'}</p>
+                    <p className="text-[10px] text-rose-700 mt-0.5">Vous pouvez relancer l'envoi ci-dessous sans créer de doublon de clôture.</p>
+                  </div>
+                </div>
+              )}
+
               {activeReportClosure.emailed_to && activeReportClosure.emailed_to.length > 0 ? (
                 <p className="text-[11px] text-slate-600">
                   Destinataires configurés : <strong className="text-slate-800">{activeReportClosure.emailed_to.join(', ')}</strong>
@@ -4725,7 +4815,7 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
                 />
                 <button
                   type="button"
-                  onClick={handleSendReportByEmail}
+                  onClick={() => handleSendReportByEmail()}
                   disabled={isSendingReportMail}
                   className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition flex items-center gap-1 shadow-sm disabled:opacity-50 cursor-pointer"
                 >
@@ -4735,7 +4825,7 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
                     </>
                   ) : (
                     <>
-                      <Send className="w-3 h-3" /> Envoyer par mail
+                      <Send className="w-3 h-3" /> {activeReportClosure.email_status === 'ECHEC' ? 'Réessayer l\'envoi' : 'Envoyer par mail'}
                     </>
                   )}
                 </button>
@@ -4763,7 +4853,7 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
         isOpen={showDestinatairesModal}
         onClose={() => setShowDestinatairesModal(false)}
         companyId={currentCompanyId}
-        siteId={typeof window !== 'undefined' ? (localStorage.getItem('gestio229_active_site_id') || localStorage.getItem('gestio229_active_activity_id') || undefined) : undefined}
+        siteId={getScopedSiteId(currentSectorSlug)}
         sectorId={secteurActif?.id || currentSectorSlug}
         sectorSlug={currentSectorSlug}
         sectorName={secteurActif?.nom || currentSectorSlug.toUpperCase()}

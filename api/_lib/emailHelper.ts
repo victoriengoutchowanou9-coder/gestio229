@@ -72,7 +72,12 @@ export function getSupabaseClient() {
   const rawUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL
   const finalUrl = sanitizeSupabaseUrl(rawUrl)
 
-  const rawKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY
+  const rawKey =
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_SERVICE_SECRET_ROLE_KEY ||
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    process.env.SUPABASE_ANON_KEY
   const finalKey = sanitizeSupabaseKey(rawKey)
 
   try {
@@ -306,11 +311,16 @@ function createSmtpTransporter(port: number, secure: boolean) {
     host,
     port,
     secure,
+    requireTLS: !secure,
     auth: { user, pass },
-    tls: { rejectUnauthorized: false },
-    connectionTimeout: 4000,
-    greetingTimeout: 4000,
-    socketTimeout: 9000,
+    tls: {
+      minVersion: 'TLSv1.2',
+      servername: host,
+      rejectUnauthorized: false,
+    },
+    connectionTimeout: 6000,
+    greetingTimeout: 6000,
+    socketTimeout: 12000,
   })
 }
 
@@ -333,7 +343,7 @@ export const createResilientTransporter = createSmtpTransporter
 export async function sendTrackedEmail(options: EmailSendOptions): Promise<EmailSendResult> {
   const sb = getSupabaseClient()
   const fromName = (process.env.SMTP_FROM_NAME || 'GESTIO 229').trim()
-  const fromEmail = (process.env.SMTP_FROM_EMAIL || process.env.SMTP_USER || 'victoriengoutchowanou2024@gmail.com').trim()
+  const fromEmail = (process.env.SMTP_FROM_EMAIL || process.env.SMTP_USER || 'rapports@gestio229.com').trim()
   const fromHeader = `"${fromName}" <${fromEmail}>`
 
   // Nettoyer la liste des destinataires
@@ -352,6 +362,7 @@ export async function sendTrackedEmail(options: EmailSendOptions): Promise<Email
   }
 
   let logId: string | undefined
+  let logIds: string[] = []
   const primaryRecipient = cleanRecipients[0]
   const meta = options.metadata || {}
   const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -362,32 +373,36 @@ export async function sendTrackedEmail(options: EmailSendOptions): Promise<Email
   const scopedSectorId = meta.sectorId ? String(meta.sectorId) : scopedSectorSlug
   const scopedCaisseId = meta.caisseId ? String(meta.caisseId) : null
 
-  // 1. Enregistrement initial dans email_delivery_logs (isolé par entreprise, site et secteur)
+  // 1. Enregistrement initial dans email_delivery_logs (une entrée par destinataire, isolée par entreprise, site et secteur)
   try {
-    const { data: logRow } = await sb
-      .from('email_delivery_logs')
-      .insert({
-        company_id: scopedCompanyId,
-        site_id: scopedSiteId,
-        sector_id: scopedSectorId,
-        sector_slug: scopedSectorSlug,
-        caisse_id: scopedCaisseId,
-        recipient_email: primaryRecipient,
-        email_type: options.emailType,
-        status: 'demande',
-        provider: 'pending',
-        subject: options.subject,
-        ip_address: options.clientIp || null,
-        metadata: {
-          ...meta,
-          all_recipients: cleanRecipients,
-          has_attachments: !!(options.attachments && options.attachments.length > 0),
-        },
-      })
-      .select('id')
-      .maybeSingle()
+    const logRowsToInsert = cleanRecipients.map((recipientEmail) => ({
+      company_id: scopedCompanyId,
+      site_id: scopedSiteId,
+      sector_id: scopedSectorId,
+      sector_slug: scopedSectorSlug,
+      caisse_id: scopedCaisseId,
+      recipient_email: recipientEmail,
+      email_type: options.emailType,
+      status: 'demande',
+      provider: 'pending',
+      subject: options.subject,
+      ip_address: options.clientIp || null,
+      metadata: {
+        ...meta,
+        all_recipients: cleanRecipients,
+        has_attachments: !!(options.attachments && options.attachments.length > 0),
+      },
+    }))
 
-    logId = logRow?.id
+    const { data: insertedRows } = await sb
+      .from('email_delivery_logs')
+      .insert(logRowsToInsert)
+      .select('id')
+
+    if (Array.isArray(insertedRows) && insertedRows.length > 0) {
+      logIds = insertedRows.map((r: any) => r.id).filter(Boolean)
+      logId = logIds[0]
+    }
   } catch (err: any) {
     // Fallback transparent sur audit_logs
     try {
@@ -398,6 +413,7 @@ export async function sendTrackedEmail(options: EmailSendOptions): Promise<Email
         entity_name: 'email_service',
         details: JSON.stringify({
           recipient: primaryRecipient,
+          recipients: cleanRecipients,
           recipientsCount: cleanRecipients.length,
           type: options.emailType,
           subject: options.subject,
@@ -413,7 +429,7 @@ export async function sendTrackedEmail(options: EmailSendOptions): Promise<Email
   if (resendKey && resendKey.startsWith('re_')) {
     const resendRes = await sendViaResend(resendKey, fromName, fromEmail, cleanRecipients, options)
     if (resendRes.success) {
-      await recordEmailSuccess(sb, logId, 'resend_api', resendRes.messageId, cleanRecipients, options)
+      await recordEmailSuccess(sb, logIds, 'resend_api', resendRes.messageId, cleanRecipients, options, scopedCompanyId, scopedSectorSlug)
       return {
         success: true,
         provider: 'resend_api',
@@ -432,7 +448,7 @@ export async function sendTrackedEmail(options: EmailSendOptions): Promise<Email
   if (brevoKey) {
     const brevoRes = await sendViaBrevo(brevoKey, fromName, fromEmail, cleanRecipients, options)
     if (brevoRes.success) {
-      await recordEmailSuccess(sb, logId, 'brevo_api', brevoRes.messageId, cleanRecipients, options)
+      await recordEmailSuccess(sb, logIds, 'brevo_api', brevoRes.messageId, cleanRecipients, options, scopedCompanyId, scopedSectorSlug)
       return {
         success: true,
         provider: 'brevo_api',
@@ -446,14 +462,17 @@ export async function sendTrackedEmail(options: EmailSendOptions): Promise<Email
     }
   }
 
-  // ─── 4. CAS C : GMAIL SMTP VIA NODEMAILER (PORT 587 STARTTLS / PORT 465 SSL) ─
+  // ─── 4. CAS C : GMAIL SMTP VIA NODEMAILER (PORT 465 SSL / PORT 587 STARTTLS) ─
   const smtpPass = (process.env.SMTP_PASS || '').trim().replace(/\s+/g, '')
   const smtpUser = (process.env.SMTP_USER || process.env.SMTP_FROM_EMAIL || '').trim()
 
   if (smtpPass && smtpUser) {
     let lastSmtpError: any = null
     let info: any = null
-    let activeSmtpProvider: 'smtp_gmail_465' | 'smtp_gmail_587' = 'smtp_gmail_587'
+    let activeSmtpProvider: 'smtp_gmail_465' | 'smtp_gmail_587' = 'smtp_gmail_465'
+
+    // Utiliser l'adresse SMTP authentifiée pour l'en-tête From afin d'éviter le rejet Gmail
+    const smtpFromHeader = `"${fromName}" <${smtpUser}>`
 
     // Formater les pièces jointes pour Nodemailer
     const nodemailerAttachments = options.attachments?.map((att) => {
@@ -473,81 +492,112 @@ export async function sendTrackedEmail(options: EmailSendOptions): Promise<Email
       }
     })
 
-    // Ordre dynamique selon SMTP_PORT configuré dans Vercel (587 par défaut, recommandé cloud)
-    const configuredPort = Number(process.env.SMTP_PORT || '587') || 587
+    // Ordre dynamique selon SMTP_PORT configuré (465 SSL ou 587 STARTTLS)
+    const configuredPort = Number(process.env.SMTP_PORT || '465') || 465
     const prefer587 = configuredPort === 587
     const firstPort = prefer587 ? 587 : 465
     const firstSecure = prefer587 ? false : true
     const secondPort = prefer587 ? 465 : 587
     const secondSecure = prefer587 ? true : false
 
-    // Tentative 1 : Port prioritaire avec timeout strict <= 10s
-    const smtpDeadline = Date.now() + 9500
+    // Tentative 1 : Port prioritaire avec budget global 18s (repli automatique si échec socket)
+    const smtpDeadline = Date.now() + 18000
+    let transporterFirst: any = null
     try {
-      const transporterFirst = createSmtpTransporter(firstPort, firstSecure)
-      info = await withTimeout(
+      transporterFirst = createSmtpTransporter(firstPort, firstSecure)
+      const sendRes = await withTimeout(
         transporterFirst.sendMail({
-          from: fromHeader,
+          from: smtpFromHeader,
           to: cleanRecipients.join(', '),
+          replyTo: fromEmail !== smtpUser ? fromEmail : undefined,
           subject: options.subject,
           html: options.html,
           text: options.text || options.html.replace(/<[^>]+>/g, ' '),
           attachments: nodemailerAttachments,
         }),
-        Math.max(3000, smtpDeadline - Date.now()),
-        `Délai SMTP port ${firstPort} dépassé (timeout 10s)`
+        Math.max(4000, smtpDeadline - Date.now()),
+        `Délai SMTP port ${firstPort} dépassé`
       )
+      if (!sendRes || ((!sendRes.accepted || sendRes.accepted.length === 0) && !sendRes.messageId)) {
+        throw new Error(`Le serveur SMTP port ${firstPort} n'a accepté aucun destinataire.`)
+      }
+      info = sendRes
       activeSmtpProvider = firstPort === 465 ? 'smtp_gmail_465' : 'smtp_gmail_587'
     } catch (errFirst: any) {
       lastSmtpError = errFirst
       console.warn(`[EmailHelper] Port ${firstPort} échoué (${errFirst?.message})`)
 
       const remainingMs = smtpDeadline - Date.now()
-      // Tentative 2 uniquement si du budget (< 10s global) reste disponible
-      if (remainingMs > 3000) {
+      // Tentative 2 sur le port alternatif si du budget reste disponible
+      if (remainingMs > 4000) {
+        let transporterSecond: any = null
         try {
-          const transporterSecond = createSmtpTransporter(secondPort, secondSecure)
-          info = await withTimeout(
+          transporterSecond = createSmtpTransporter(secondPort, secondSecure)
+          const sendRes2 = await withTimeout(
             transporterSecond.sendMail({
-              from: fromHeader,
+              from: smtpFromHeader,
               to: cleanRecipients.join(', '),
+              replyTo: fromEmail !== smtpUser ? fromEmail : undefined,
               subject: options.subject,
               html: options.html,
               text: options.text || options.html.replace(/<[^>]+>/g, ' '),
               attachments: nodemailerAttachments,
             }),
             remainingMs,
-            `Délai SMTP port ${secondPort} dépassé (timeout 10s)`
+            `Délai SMTP port ${secondPort} dépassé`
           )
+          if (!sendRes2 || ((!sendRes2.accepted || sendRes2.accepted.length === 0) && !sendRes2.messageId)) {
+            throw new Error(`Le serveur SMTP port ${secondPort} n'a accepté aucun destinataire.`)
+          }
+          info = sendRes2
           activeSmtpProvider = secondPort === 465 ? 'smtp_gmail_465' : 'smtp_gmail_587'
           lastSmtpError = null
         } catch (errSecond: any) {
           lastSmtpError = errSecond
           console.error(`[EmailHelper] Port ${secondPort} échoué également :`, errSecond?.message)
+        } finally {
+          try { transporterSecond?.close?.() } catch (_) {}
         }
       }
+    } finally {
+      try { transporterFirst?.close?.() } catch (_) {}
     }
 
-    if (info && (info.messageId || info.accepted?.length > 0)) {
-      await recordEmailSuccess(sb, logId, activeSmtpProvider, info.messageId, cleanRecipients, options)
+    const acceptedList: string[] = Array.isArray(info?.accepted)
+      ? info.accepted.map((a: any) => String(a).trim().toLowerCase()).filter(Boolean)
+      : []
+
+    if (info && (acceptedList.length > 0 || info.messageId)) {
+      const finalAccepted = acceptedList.length > 0 ? acceptedList : cleanRecipients
+      await recordEmailSuccess(sb, logIds, activeSmtpProvider, info.messageId, finalAccepted, options, scopedCompanyId, scopedSectorSlug)
       return {
         success: true,
         provider: activeSmtpProvider,
         providerLabel: activeSmtpProvider === 'smtp_gmail_465' ? 'Gmail SMTP (Port 465 SSL)' : 'Gmail SMTP (Port 587 TLS)',
         messageId: info.messageId,
-        recipients: cleanRecipients,
+        recipients: finalAccepted,
         logId,
       }
     }
 
     // Diagnostic précis de l'échec SMTP
     const diag = diagnoseEmailError(lastSmtpError)
-    await recordEmailFailure(sb, logId, 'smtp_gmail', lastSmtpError?.message, diag.diagnostic, cleanRecipients)
+    await recordEmailFailure(
+      sb,
+      logIds,
+      configuredPort === 465 ? 'smtp_gmail_465' : 'smtp_gmail_587',
+      lastSmtpError?.message,
+      diag.diagnostic,
+      cleanRecipients,
+      options,
+      scopedCompanyId,
+      scopedSectorSlug
+    )
 
     return {
       success: false,
       provider: 'none',
-      providerLabel: 'Gmail SMTP',
+      providerLabel: `Gmail SMTP (Port ${configuredPort})`,
       error: lastSmtpError?.message || 'Connexion SMTP fermée inopinément.',
       diagnostic: diag.diagnostic,
       recipients: cleanRecipients,
@@ -560,7 +610,7 @@ export async function sendTrackedEmail(options: EmailSendOptions): Promise<Email
     'Aucun service d\'envoi email opérationnel. ' +
     'Veuillez configurer RESEND_API_KEY (recommandé pour Vercel) ou SMTP_PASS (mot de passe d\'application Google) dans vos variables d\'environnement Vercel.'
 
-  await recordEmailFailure(sb, logId, 'none', 'Credentials missing', missingError, cleanRecipients)
+  await recordEmailFailure(sb, logIds, 'none', 'Credentials missing', missingError, cleanRecipients, options, scopedCompanyId, scopedSectorSlug)
 
   return {
     success: false,
@@ -582,14 +632,16 @@ export async function sendTrackedEmail(options: EmailSendOptions): Promise<Email
  */
 async function recordEmailSuccess(
   sb: any,
-  logId: string | undefined,
+  logIds: string[],
   provider: string,
   messageId: string | undefined,
   recipients: string[],
-  options: EmailSendOptions
+  options: EmailSendOptions,
+  companyId: string | null,
+  sectorSlug: string | null
 ) {
   try {
-    if (logId) {
+    if (logIds.length > 0) {
       await sb
         .from('email_delivery_logs')
         .update({
@@ -603,11 +655,13 @@ async function recordEmailSuccess(
             delivered_at: new Date().toISOString(),
           },
         })
-        .eq('id', logId)
+        .in('id', logIds)
     }
 
-    // Journalisation d'audit complémentaire
+    // Journalisation d'audit complémentaire isolée par entreprise et secteur
     await sb.from('audit_logs').insert({
+      company_id: companyId,
+      sector_slug: sectorSlug,
       action: 'EMAIL_SENT_SUCCESS',
       entity_name: 'email_delivery',
       details: JSON.stringify({
@@ -616,47 +670,61 @@ async function recordEmailSuccess(
         messageId,
         subject: options.subject,
         type: options.emailType,
+        sectorSlug,
+        siteId: options.metadata?.siteId || null,
       }),
     })
   } catch (_) {}
 }
 
 /**
- * Journalise un échec de livraison dans Supabase
+ * Journalise un échec de livraison dans Supabase (avec motif précis et conservation du contexte secteur)
  */
 async function recordEmailFailure(
   sb: any,
-  logId: string | undefined,
+  logIds: string[],
   provider: string,
   rawError: string | undefined,
   diagnostic: string,
-  recipients: string[]
+  recipients: string[],
+  options: EmailSendOptions,
+  companyId: string | null,
+  sectorSlug: string | null
 ) {
+  const exactReason = [rawError, diagnostic && diagnostic !== rawError ? diagnostic : ''].filter(Boolean).join(' — ')
   try {
-    if (logId) {
+    if (logIds.length > 0) {
       await sb
         .from('email_delivery_logs')
         .update({
           status: 'echec',
           provider,
-          error_message: rawError || diagnostic,
+          error_message: exactReason || 'Échec de transmission SMTP',
           metadata: {
+            ...(options.metadata || {}),
             diagnostic,
+            rawError: rawError || null,
             recipients,
             failed_at: new Date().toISOString(),
           },
         })
-        .eq('id', logId)
+        .in('id', logIds)
     }
 
     await sb.from('audit_logs').insert({
+      company_id: companyId,
+      sector_slug: sectorSlug,
       action: 'EMAIL_SENT_FAILURE',
       entity_name: 'email_delivery',
       details: JSON.stringify({
         recipients,
         provider,
-        error: rawError,
+        error: exactReason || rawError,
         diagnostic,
+        subject: options.subject,
+        type: options.emailType,
+        sectorSlug,
+        siteId: options.metadata?.siteId || null,
       }),
     })
   } catch (_) {}

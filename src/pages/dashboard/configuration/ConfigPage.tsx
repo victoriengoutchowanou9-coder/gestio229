@@ -16,7 +16,7 @@ import { useAuthStore } from '../../../store/authStore'
 import { useUIStore } from '../../../store/uiStore'
 import { useTenant } from '../../../hooks/useTenant'
 import { ALL_SECTORS_CATALOG } from '../../../core/modules/moduleRegistry'
-import { getActiveSectorMeta } from '../../../lib/sectorClient'
+import { getActiveSectorMeta, getScopedSiteId } from '../../../lib/sectorClient'
 import SectorLoader from '../../../lib/SectorLoader'
 import {
   getRolesForSector,
@@ -944,9 +944,7 @@ export const ConfigPage: React.FC = () => {
         { email: form.closure_email_3, nom: 'Comptabilité' },
       ].filter((x) => x.email && x.email.includes('@'))
 
-      const activeSiteId = typeof window !== 'undefined'
-        ? (localStorage.getItem('gestio229_active_site_id') || localStorage.getItem('gestio229_active_activity_id') || undefined)
-        : undefined
+      const activeSiteId = getScopedSiteId(currentSectorSlug || 'boutique')
       const recipientScope = {
         companyId: company.id,
         siteId: activeSiteId,

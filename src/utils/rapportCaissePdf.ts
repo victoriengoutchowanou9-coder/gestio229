@@ -7,6 +7,7 @@ import jsPDF from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import { formatFCFA } from './formatters'
 import { supabase } from '../lib/supabase'
+import { getScopedSiteId } from '../lib/sectorClient'
 
 import { formatMontantFCFA, generateFermetureCaisseHTML, FermetureCaisseData } from './generateFermetureCaisseHTML'
 export { generateFermetureCaisseHTML, formatMontantFCFA }
@@ -100,8 +101,8 @@ const fmt = (n: number = 0) => formatMontantFCFA(n)
 
 /**
  * Génère le document PDF officiel de Fermeture de Caisse
- * Reproduisant à l'identique la structure moderne en carte de l'email :
  * Palette : #0F1F3C (Bleu nuit), #0E9F6E (Vert), #FFFFFF (Blanc), #F3F4F6 (Gris clair), #111827 (Texte)
+ * Contient obligatoirement : Date de clôture, CA, Encaissements Espèces, Mobile Money, Dépenses, Solde de caisse, Détail des opérations
  */
 export function genererRapportCaissePDF(
   donnees: RapportCaisseData,
@@ -141,9 +142,9 @@ export function genererRapportCaissePDF(
   const momo = Number(syn.momoDuJour ?? donnees.momo ?? 0)
   const depenses = Number(
     syn.totalDepensesJour ??
-    ((syn.depensesEspeces || 0) + (syn.depensesMomo || 0)) ??
-    donnees.depenses ??
-    0
+    (syn.depensesEspeces !== undefined || syn.depensesMomo !== undefined
+      ? (syn.depensesEspeces || 0) + (syn.depensesMomo || 0)
+      : donnees.depenses ?? 0)
   )
   const remboursement = Number(
     syn.totalRemboursementsJour ??
@@ -156,6 +157,10 @@ export function genererRapportCaissePDF(
     ? donnees.margePercent
     : (ca > 0 ? Math.round((marge / ca) * 100) : 0)
   const creances = Number(syn.totalCreances ?? donnees.creances ?? 0)
+
+  const soldeCaisseEspeces = Number(syn.fondReelEspeces ?? syn.fondTheoriqueEspeces ?? syn.fondActuelEspeces ?? 0)
+  const soldeCaisseMomo = Number(syn.fondReelMomo ?? syn.fondTheoriqueMomo ?? syn.fondActuelMomo ?? 0)
+  const soldeCaisseTotal = Number(syn.fondActuel ?? (soldeCaisseEspeces + soldeCaisseMomo))
 
   const rawTop5 = donnees.top5 || donnees.top5Produits || []
   const top5 = rawTop5.slice(0, 5).map((p: any) => ({
@@ -170,12 +175,14 @@ export function genererRapportCaissePDF(
 
   // Calcul dynamique de la hauteur de la carte
   const top5BlockHeight = top5.length > 0 ? (top5.length * 8 + 4) : 14
-  const cardHeight = 175 + top5BlockHeight + 28
+  const top5BoxY = 212
+  const footerY = top5BoxY + top5BlockHeight + 5
 
   // 2. Carte principale (#FFFFFF) avec bordure fine (#E5E7EB)
   const cardX = 18
   const cardY = 12
   const cardW = 174
+  const cardHeight = (footerY + 14 + 5) - cardY
   const innerX = 24
   const innerW = 162
   const rightAlignX = 180
@@ -343,24 +350,65 @@ export function genererRapportCaissePDF(
   doc.setTextColor(17, 24, 39)
   doc.text(fmt(creances), rightAlignX, 158.5, { align: 'right' })
 
-  // 8. Section 5 - TOP 5 PRODUITS VENDUS DU JOUR
+  // 8. Section 5 - SOLDE DE CAISSE À LA CLÔTURE
   doc.setFont('helvetica', 'bold')
   doc.setFontSize(8)
   doc.setTextColor(15, 31, 60)
-  doc.text("TOP 5 PRODUITS VENDUS DU JOUR", innerX, 173)
+  doc.text("SOLDE DE CAISSE (CLÔTURE)", innerX, 173)
+
+  doc.setFillColor(248, 250, 252)
+  doc.setDrawColor(203, 213, 225)
+  doc.setLineWidth(0.3)
+  doc.roundedRect(innerX, 176, innerW, 26, 3, 3, 'FD')
+
+  doc.setFont('helvetica', 'normal')
+  doc.setFontSize(8.5)
+  doc.setTextColor(71, 85, 105)
+  doc.text("Solde Espèces en caisse", innerX + 6, 182.5)
+  doc.setFont('helvetica', 'bold')
+  doc.setTextColor(17, 24, 39)
+  doc.text(fmt(soldeCaisseEspeces), rightAlignX, 182.5, { align: 'right' })
+
+  doc.setDrawColor(226, 232, 240)
+  doc.setLineWidth(0.2)
+  doc.line(innerX + 6, 185, rightAlignX, 185)
+
+  doc.setFont('helvetica', 'normal')
+  doc.setFontSize(8.5)
+  doc.setTextColor(71, 85, 105)
+  doc.text("Solde Mobile Money", innerX + 6, 190)
+  doc.setFont('helvetica', 'bold')
+  doc.setTextColor(17, 24, 39)
+  doc.text(fmt(soldeCaisseMomo), rightAlignX, 190, { align: 'right' })
+
+  doc.line(innerX + 6, 192.5, rightAlignX, 192.5)
+
+  doc.setFont('helvetica', 'bold')
+  doc.setFontSize(9)
+  doc.setTextColor(15, 31, 60)
+  doc.text("Solde total consolidé de caisse", innerX + 6, 198.5)
+  doc.setFontSize(10.5)
+  doc.setTextColor(14, 159, 110)
+  doc.text(fmt(soldeCaisseTotal), rightAlignX, 198.5, { align: 'right' })
+
+  // 9. Section 6 - TOP 5 PRODUITS VENDUS DU JOUR
+  doc.setFont('helvetica', 'bold')
+  doc.setFontSize(8)
+  doc.setTextColor(15, 31, 60)
+  doc.text("TOP 5 PRODUITS VENDUS DU JOUR", innerX, 209)
 
   doc.setFillColor(255, 255, 255)
   doc.setDrawColor(229, 231, 235)
   doc.setLineWidth(0.3)
-  doc.roundedRect(innerX, 176, innerW, top5BlockHeight, 3, 3, 'FD')
+  doc.roundedRect(innerX, top5BoxY, innerW, top5BlockHeight, 3, 3, 'FD')
 
   if (top5.length === 0) {
     doc.setFont('helvetica', 'italic')
     doc.setFontSize(8)
     doc.setTextColor(156, 163, 175)
-    doc.text("Aucune vente enregistrée pour cette session.", 105, 184, { align: 'center' })
+    doc.text("Aucune vente enregistrée pour cette session.", 105, top5BoxY + 8, { align: 'center' })
   } else {
-    let rowY = 183
+    let rowY = top5BoxY + 7
     top5.forEach((p, idx) => {
       doc.setFont('helvetica', 'bold')
       doc.setFontSize(8.5)
@@ -390,8 +438,7 @@ export function genererRapportCaissePDF(
     })
   }
 
-  // 9. Footer
-  const footerY = 176 + top5BlockHeight + 6
+  // 10. Footer
   doc.setFillColor(248, 250, 252)
   doc.setDrawColor(226, 232, 240)
   doc.setLineWidth(0.3)
@@ -407,17 +454,18 @@ export function genererRapportCaissePDF(
   doc.setTextColor(148, 163, 184)
   doc.text(`Plateforme de Gestion Commerciale, Caisse & Trésorerie • www.gestio229.com`, 105, footerY + 10, { align: 'center' })
 
-  // 10. Audit / Mouvements optionnels sur page suivante (traçabilité comptable)
-  if (donnees.mouvements && donnees.mouvements.length > 0) {
-    doc.addPage()
-    doc.setFillColor(15, 31, 60)
-    doc.rect(0, 0, 210, 20, 'F')
-    doc.setTextColor(255, 255, 255)
-    doc.setFontSize(11)
-    doc.setFont('helvetica', 'bold')
-    doc.text(`ANNEXE : JOURNAL DÉTAILLÉ DES MOUVEMENTS (${donnees.mouvements.length} opérations)`, 14, 13)
+  // 11. Page 2 — DÉTAIL DES OPÉRATIONS (traçabilité comptable complète)
+  const mouvementsList = Array.isArray(donnees.mouvements) ? donnees.mouvements : []
+  doc.addPage()
+  doc.setFillColor(15, 31, 60)
+  doc.rect(0, 0, 210, 20, 'F')
+  doc.setTextColor(255, 255, 255)
+  doc.setFontSize(11)
+  doc.setFont('helvetica', 'bold')
+  doc.text(`DÉTAIL DES OPÉRATIONS (${mouvementsList.length} opération${mouvementsList.length > 1 ? 's' : ''})`, 14, 13)
 
-    const corpsMouvements = donnees.mouvements.slice(0, 40).map((m) => [
+  if (mouvementsList.length > 0) {
+    const corpsMouvements = mouvementsList.slice(0, 150).map((m) => [
       m.heure || '--:--',
       m.type,
       fmt(m.montant),
@@ -450,6 +498,11 @@ export function genererRapportCaissePDF(
         5: { cellWidth: 34 }
       }
     })
+  } else {
+    doc.setTextColor(100, 116, 139)
+    doc.setFont('helvetica', 'italic')
+    doc.setFontSize(9.5)
+    doc.text('Aucune opération individuelle enregistrée pour cette session.', 14, 34)
   }
 
   // Nom de fichier normalisé
@@ -491,6 +544,8 @@ export async function envoyerRapportCaisseMail(params: {
   sectorSlug?: string
   siteId?: string
   caisseId?: string
+  clotureId?: string
+  forceResend?: boolean
   date: string
   heure?: string
   pdfBase64: string
@@ -508,12 +563,17 @@ export async function envoyerRapportCaisseMail(params: {
     top5Produits?: Array<{ nom: string; quantite?: number; qte?: number; totalVentes?: number; montant?: number }>
     [key: string]: any
   }
-}): Promise<{ success: boolean; message: string; recipients: string[]; queued?: boolean }> {
-  const { companyId, secteurId, sectorSlug, siteId, caisseId, date, heure, pdfBase64, emails, metadata } = params
+}): Promise<{ success: boolean; message: string; recipients: string[]; queued?: boolean; providerLabel?: string; messageId?: string; logId?: string }> {
+  const { companyId, secteurId, sectorSlug, siteId, caisseId, clotureId, forceResend, date, heure, pdfBase64, emails, metadata } = params
+
+  const cleanPdf = (pdfBase64 || '').replace(/^data:[^;]+;base64,/, '').trim()
+  if (!cleanPdf || cleanPdf.length < 100) {
+    throw new Error('Le rapport PDF de caisse est vide ou non généré. Envoi impossible.')
+  }
 
   try {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
-    const timer = controller ? setTimeout(() => controller.abort(), 12000) : null
+    const timer = controller ? setTimeout(() => controller.abort(), 25000) : null
 
     const response = await fetch('/api/send-rapport-pdf', {
       method: 'POST',
@@ -525,11 +585,13 @@ export async function envoyerRapportCaisseMail(params: {
         companyId,
         secteurId,
         sectorSlug: sectorSlug || secteurId,
-        siteId: siteId || (typeof window !== 'undefined' ? localStorage.getItem('gestio229_active_site_id') || localStorage.getItem('gestio229_active_activity_id') || undefined : undefined),
+        siteId: siteId || getScopedSiteId(sectorSlug || secteurId),
         caisseId,
+        clotureId,
+        forceResend: Boolean(forceResend),
         date,
         heure: heure || new Date().toLocaleTimeString('fr-BJ', { hour: '2-digit', minute: '2-digit' }),
-        pdfBase64,
+        pdfBase64: cleanPdf,
         emails,
         metadata
       })
@@ -544,22 +606,28 @@ export async function envoyerRapportCaisseMail(params: {
       let cleanMsg = text.replace(/<[^>]+>/g, '').trim().slice(0, 300)
       if (cleanMsg.includes('FUNCTION_INVOCATION_FAILED')) {
         cleanMsg = "Échec d'exécution serveur Vercel. Vérifiez les variables d'environnement SMTP dans Vercel."
+      } else if (cleanMsg.includes('FUNCTION_INVOCATION_TIMEOUT')) {
+        cleanMsg = "Délai d'exécution serveur dépassé (Timeout Vercel)."
       }
       throw new Error(cleanMsg || 'Erreur serveur HTTP ' + response.status)
     }
 
     if (!response.ok || !result.success) {
-      throw new Error(result.error || result.message || `Erreur serveur (${response.status})`)
+      const diagPart = result?.diagnostic && result.diagnostic !== result?.error ? ` — ${result.diagnostic}` : ''
+      throw new Error((result.error || result.message || `Erreur serveur (${response.status})`) + diagPart)
     }
 
     return {
       success: true,
       message: result.message || 'Rapport transmis avec succès !',
-      recipients: result.recipients || emails || []
+      recipients: result.recipients || emails || [],
+      providerLabel: result.providerLabel,
+      messageId: result.messageId,
+      logId: result.logId,
     }
   } catch (err: any) {
     if (err?.name === 'AbortError') {
-      throw new Error("Délai d'envoi dépassé (> 12s). Le rapport reste généré et pourra être retransmis.")
+      throw new Error("Délai d'envoi dépassé (> 25s). Le rapport reste généré et pourra être retransmis.")
     }
     console.error('[envoyerRapportCaisseMail] Erreur appel API backend :', err)
     throw err

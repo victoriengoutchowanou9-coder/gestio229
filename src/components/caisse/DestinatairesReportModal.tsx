@@ -544,7 +544,7 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
           </button>
 
           {showLogs && (
-            <div className="mt-2 p-2 bg-slate-50 border border-slate-200 rounded-2xl max-h-[140px] overflow-y-auto space-y-1.5 text-xs">
+            <div className="mt-2 p-2 bg-slate-50 border border-slate-200 rounded-2xl max-h-[180px] overflow-y-auto space-y-1.5 text-xs">
               {loadingLogs ? (
                 <div className="text-center py-3 text-slate-400 flex items-center justify-center gap-2">
                   <RefreshCw className="w-3.5 h-3.5 animate-spin" /> Chargement de l'historique...
@@ -555,26 +555,36 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
                 </div>
               ) : (
                 deliveryLogs.map((log) => (
-                  <div key={log.id} className="p-2 bg-white rounded-xl border border-slate-100 flex items-center justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
-                          log.status === 'envoye'
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : log.status === 'en_attente' || log.status === 'demande'
-                            ? 'bg-amber-100 text-amber-800'
-                            : 'bg-rose-100 text-rose-800'
-                        }`}>
-                          {log.status === 'envoye' ? 'Envoyé' : log.status === 'echec' ? 'Échec' : 'En attente'}
-                        </span>
-                        <span className="font-mono text-[11px] text-slate-800 truncate">{log.recipient_email}</span>
-                      </div>
-                      <div className="text-[10px] text-slate-400 flex items-center gap-2 mt-0.5">
-                        <span>{new Date(log.created_at).toLocaleString('fr-BJ', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</span>
-                        <span>•</span>
-                        <span>{log.provider}</span>
+                  <div key={log.id} className="p-2 bg-white rounded-xl border border-slate-100 flex flex-col gap-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                            log.status === 'envoye'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : log.status === 'en_attente' || log.status === 'demande'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-rose-100 text-rose-800'
+                          }`}>
+                            {log.status === 'envoye' ? 'Envoyé' : log.status === 'echec' ? 'Échec' : 'En attente'}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-800 truncate">{log.recipient_email}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[9px] font-semibold">
+                            {log.sector_slug || resolvedCtx?.sectorSlug || activeSectorLabel}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-400 flex items-center gap-2 mt-0.5">
+                          <span>{new Date(log.created_at).toLocaleString('fr-BJ', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
+                          <span>•</span>
+                          <span>{log.provider}</span>
+                        </div>
                       </div>
                     </div>
+                    {log.status === 'echec' && log.error_message && (
+                      <div className="text-[10px] text-rose-700 bg-rose-50 border border-rose-100 rounded-lg px-2 py-1 leading-snug break-words">
+                        <strong>Motif :</strong> {log.error_message}
+                      </div>
+                    )}
                   </div>
                 ))
               )}
