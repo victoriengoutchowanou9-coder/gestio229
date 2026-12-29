@@ -16,7 +16,7 @@ import { supabase } from '../../../lib/supabase'
 import { useAuthStore } from '../../../store/authStore'
 import { useUIStore } from '../../../store/uiStore'
 import { useTenant } from '../../../hooks/useTenant'
-import { getActiveSectorSlug, filterItemsForSector } from '../../../lib/sectorClient'
+import { getActiveSectorSlug, filterItemsForSector, canonicalSectorSlug, getScopedSiteId } from '../../../lib/sectorClient'
 import { NewProductModal, StockSheetModal, ModalPortal } from '../../../components/modals'
 import { showConfirm } from '../../../components/modals/CustomModalGestio'
 import { formatFCFA } from '../../../utils/tax'
@@ -27,7 +27,8 @@ import {
   calcValeurStockMagasinAchat,
   calcValeurStockVente,
   calcValorisationTotaleAchatProduit,
-  calcValorisationTotaleVenteProduit
+  calcValorisationTotaleVenteProduit,
+  computeDoubleLocationInventoryLine
 } from '../../../lib/stockCalcul'
 import clsx from 'clsx'
 
@@ -56,19 +57,43 @@ interface InventoryItem {
   code: string
   name: string
   unit: string
-  stockTheorique: number
-  stockPhysique: number
-  ecart: number
+  ucdUnit: string
+  uvUnit: string
+  coef: number
+  prixAchatUcd: number
+  prixAchatUv: number
+  stockTheoriqueMagasin: number
+  stockTheoriqueVente: number
+  stockPhysiqueMagasin: number
+  stockPhysiqueVente: number
+  ecartMagasin: number
+  ecartVente: number
+  ecartTotal: number
+  valeurEcartMagasin: number
+  valeurEcartVente: number
   valeurEcart: number
   observation?: string
+  // Rétrocompatibilité anciens historiques
+  stockTheorique?: number
+  stockPhysique?: number
+  ecart?: number
 }
 
 export interface InventoryHistoryRecord {
   id: string
+  inventory_number?: string
   date: string
   validated_by: string
+  sector_slug?: string
+  site_id?: string
+  circuit?: string
   items_count: number
+  total_ecart_magasin?: number
+  total_ecart_vente?: number
+  total_ecart_total?: number
   total_ecart_valeur: number
+  total_theoretical_value?: number
+  total_physical_value?: number
   items: InventoryItem[]
 }
 
@@ -226,11 +251,15 @@ export const StocksPage: React.FC<StocksPageProps> = ({
   const [endDate, setEndDate] = useState<string>(new Date().toISOString().slice(0, 10))
   const [periodSalesItems, setPeriodSalesItems] = useState<Record<string, number>>({})
 
-  // État Inventaire Physique & Historique
+  // État Inventaire Physique & Historique (Double Emplacement Magasin + Vente)
   const [inventoryList, setInventoryList] = useState<InventoryItem[]>([])
   const [inventoryHistory, setInventoryHistory] = useState<InventoryHistoryRecord[]>([])
   const [selectedHistoryForPrint, setSelectedHistoryForPrint] = useState<InventoryHistoryRecord | null>(null)
   const [showHistoryPrintModal, setShowHistoryPrintModal] = useState(false)
+  const [inventorySearch, setInventorySearch] = useState('')
+  const [inventoryFilter, setInventoryFilter] = useState<'ALL' | 'WITH_DIFF' | 'CONFORME'>('ALL')
+  const [isValidatingInventory, setIsValidatingInventory] = useState(false)
+  const dirtyInventoryIdsRef = React.useRef<Set<string>>(new Set())
 
   // ─── Chargement réel depuis Supabase (isolation stricte par sous-logiciel) ──
 
@@ -254,11 +283,11 @@ export const StocksPage: React.FC<StocksPageProps> = ({
         const meta = p.sector_meta || {}
         const rawMag = p.stock_magasin !== null && p.stock_magasin !== undefined ? Number(p.stock_magasin) : null
         const metaMag = Number(meta.stock_magasin) || 0
-        const magVal = (rawMag !== null && rawMag > 0) ? rawMag : (metaMag > 0 ? metaMag : (rawMag ?? 0))
+        const magVal = rawMag !== null && !isNaN(rawMag) ? rawMag : metaMag
 
         const rawVente = p.stock_vente !== null && p.stock_vente !== undefined ? Number(p.stock_vente) : null
         const metaVente = Number(meta.stock_vente) || 0
-        const venteVal = (rawVente !== null && rawVente > 0) ? rawVente : (metaVente > 0 ? metaVente : (rawVente ?? 0))
+        const venteVal = rawVente !== null && !isNaN(rawVente) ? rawVente : metaVente
 
         const rawCoef = Number(p.coef ?? p.coefficient_conversion) || 0
         const metaCoef = Number(meta.coef) || 0
@@ -326,35 +355,91 @@ export const StocksPage: React.FC<StocksPageProps> = ({
     }
   }, [company?.id, loadData])
 
-  // Charger l'historique des inventaires depuis Supabase (limité à 50 derniers)
+  // Charger l'historique des inventaires depuis Supabase (strictement isolé par entreprise + site + secteur)
   useEffect(() => {
     if (!company?.id) return
+    const activeSectorCanon = canonicalSectorSlug(currentSectorSlug || getActiveSectorSlug())
+    const activeSiteId = getScopedSiteId(activeSectorCanon) || 'default'
+
     const fetchHistory = async () => {
       try {
         const { data: sessions } = await supabase
           .from('inventory_sessions')
-          .select('id, created_at, validated_at, inventory_number, total_discrepancy_value, notes')
+          .select('id, created_at, validated_at, inventory_number, total_theoretical_value, total_physical_value, total_discrepancy_value, notes')
           .eq('company_id', company.id)
           .order('created_at', { ascending: false })
-          .limit(50)
+          .limit(80)
 
         if (sessions && sessions.length > 0) {
-          const mapped: InventoryHistoryRecord[] = sessions.map((s: any) => {
-            let items: any[] = []
+          const mapped: InventoryHistoryRecord[] = []
+          for (const s of sessions as any[]) {
+            let parsedMeta: any = null
             if (s.notes) {
               try {
-                items = typeof s.notes === 'string' ? JSON.parse(s.notes) : s.notes
-              } catch (e) {}
+                parsedMeta = typeof s.notes === 'string' ? JSON.parse(s.notes) : s.notes
+              } catch (_) {}
             }
-            return {
+
+            const isStructured = parsedMeta && !Array.isArray(parsedMeta) && Array.isArray(parsedMeta.items)
+            if (isStructured) {
+              const recSector = canonicalSectorSlug(parsedMeta.sector_slug || '')
+              const recSite = String(parsedMeta.site_id || 'default').trim() || 'default'
+              if (recSector && activeSectorCanon && recSector !== activeSectorCanon) continue
+              if (recSite !== activeSiteId) continue
+              if (isRestaurant && parsedMeta.circuit && parsedMeta.circuit !== circuitStock) continue
+            } else if (activeSectorCanon && activeSectorCanon !== 'boutique') {
+              // Les anciens enregistrements non tagués ne doivent pas fuiter dans un autre secteur
+              continue
+            }
+
+            const rawItems: any[] = isStructured ? parsedMeta.items : (Array.isArray(parsedMeta) ? parsedMeta : [])
+            const normItems: InventoryItem[] = rawItems.map((it: any) => {
+              const thMag = Number(it.stockTheoriqueMagasin ?? 0)
+              const thVen = Number(it.stockTheoriqueVente ?? it.stockTheorique ?? 0)
+              const phMag = Number(it.stockPhysiqueMagasin ?? 0)
+              const phVen = Number(it.stockPhysiqueVente ?? it.stockPhysique ?? 0)
+              const ecMag = Number(it.ecartMagasin ?? (phMag - thMag))
+              const ecVen = Number(it.ecartVente ?? it.ecart ?? (phVen - thVen))
+              const ecTot = Number(it.ecartTotal ?? (ecMag + ecVen))
+              return {
+                ...it,
+                ucdUnit: it.ucdUnit || it.unit || 'UCD',
+                uvUnit: it.uvUnit || it.unit || 'UV',
+                coef: Number(it.coef) || 1,
+                prixAchatUcd: Number(it.prixAchatUcd) || 0,
+                prixAchatUv: Number(it.prixAchatUv) || 0,
+                stockTheoriqueMagasin: thMag,
+                stockTheoriqueVente: thVen,
+                stockPhysiqueMagasin: phMag,
+                stockPhysiqueVente: phVen,
+                ecartMagasin: ecMag,
+                ecartVente: ecVen,
+                ecartTotal: ecTot,
+                valeurEcartMagasin: Number(it.valeurEcartMagasin ?? 0),
+                valeurEcartVente: Number(it.valeurEcartVente ?? it.valeurEcart ?? 0),
+                valeurEcart: Number(it.valeurEcart ?? 0),
+              }
+            })
+
+            const summary = isStructured ? (parsedMeta.summary || {}) : {}
+            mapped.push({
               id: s.id,
+              inventory_number: s.inventory_number || undefined,
               date: s.validated_at || s.created_at,
-              validated_by: s.inventory_number || 'Responsable Stock',
-              items_count: Array.isArray(items) ? items.length : 0,
-              total_ecart_valeur: Number(s.total_discrepancy_value) || 0,
-              items: Array.isArray(items) ? items : []
-            }
-          })
+              validated_by: (isStructured && parsedMeta.validated_by_name) || s.inventory_number || 'Responsable Stock',
+              sector_slug: (isStructured && parsedMeta.sector_slug) || activeSectorCanon,
+              site_id: (isStructured && parsedMeta.site_id) || activeSiteId,
+              circuit: isStructured ? parsedMeta.circuit : undefined,
+              items_count: normItems.length,
+              total_ecart_magasin: summary.totalEcartMagasin ?? normItems.reduce((acc, x) => acc + x.ecartMagasin, 0),
+              total_ecart_vente: summary.totalEcartVente ?? normItems.reduce((acc, x) => acc + x.ecartVente, 0),
+              total_ecart_total: summary.totalEcartTotal ?? normItems.reduce((acc, x) => acc + x.ecartTotal, 0),
+              total_ecart_valeur: Number(s.total_discrepancy_value) || normItems.reduce((acc, x) => acc + x.valeurEcart, 0),
+              total_theoretical_value: Number(s.total_theoretical_value) || 0,
+              total_physical_value: Number(s.total_physical_value) || 0,
+              items: normItems,
+            })
+          }
           setInventoryHistory(mapped)
         } else {
           setInventoryHistory([])
@@ -364,26 +449,50 @@ export const StocksPage: React.FC<StocksPageProps> = ({
       }
     }
     fetchHistory()
-  }, [company?.id])
+  }, [company?.id, currentSectorSlug, isRestaurant, circuitStock])
 
-  // Synchroniser la grille d'inventaire quand les produits du secteur actif changent
+  // Synchroniser la grille d'inventaire double emplacement quand les produits du secteur actif changent
   useEffect(() => {
-    setInventoryList(
-      displayedProducts.map((p) => {
-        const totalTheo = p.stock_magasin + p.stock_vente
+    setInventoryList((prev) => {
+      const prevMap = new Map(prev.map((item) => [item.productId, item]))
+      return displayedProducts.map((p) => {
+        const details = getProductValuationDetails(p)
+        const existing = prevMap.get(p.id)
+        const isDirty = Boolean(existing && dirtyInventoryIdsRef.current.has(p.id))
+        const physMag = isDirty ? existing!.stockPhysiqueMagasin : p.stock_magasin
+        const physVente = isDirty ? existing!.stockPhysiqueVente : p.stock_vente
+        const calc = computeDoubleLocationInventoryLine(
+          p,
+          physMag,
+          physVente,
+          p.stock_magasin,
+          p.stock_vente
+        )
+
         return {
           productId: p.id,
           code: p.code,
           name: p.name,
-          unit: p.unit,
-          stockTheorique: totalTheo,
-          stockPhysique: totalTheo,
-          ecart: 0,
-          valeurEcart: 0,
-          observation: ''
+          unit: `${details.ucdUnit} / ${details.uvUnit}`,
+          ucdUnit: details.ucdUnit,
+          uvUnit: details.uvUnit,
+          coef: details.coef,
+          prixAchatUcd: calc.prixAchatUcd,
+          prixAchatUv: calc.prixAchatUv,
+          stockTheoriqueMagasin: calc.stockTheoriqueMagasin,
+          stockTheoriqueVente: calc.stockTheoriqueVente,
+          stockPhysiqueMagasin: calc.stockPhysiqueMagasin,
+          stockPhysiqueVente: calc.stockPhysiqueVente,
+          ecartMagasin: calc.ecartMagasin,
+          ecartVente: calc.ecartVente,
+          ecartTotal: calc.ecartTotal,
+          valeurEcartMagasin: calc.valeurEcartMagasin,
+          valeurEcartVente: calc.valeurEcartVente,
+          valeurEcart: calc.valeurEcart,
+          observation: isDirty ? (existing?.observation || '') : '',
         }
       })
-    )
+    })
   }, [displayedProducts])
 
   // ─── Chargement Activité Période pour la Fiche Journalière ──────────────
@@ -807,80 +916,268 @@ export const StocksPage: React.FC<StocksPageProps> = ({
     }
   }
 
-  // ─── Actions Inventaire Physique ──────────────────────────────────────────
+  // ─── Actions Inventaire Physique (Double Emplacement : Magasin & Vente) ──────
 
-  const handlePhysicalStockChange = (productId: string, val: number) => {
+  const handlePhysicalStockChange = (productId: string, location: 'magasin' | 'vente', val: number) => {
+    const safeVal = Number.isFinite(val) ? Math.max(0, val) : 0
+    dirtyInventoryIdsRef.current.add(productId)
     setInventoryList((prev) =>
       prev.map((item) => {
-        if (item.productId === productId) {
-          const phys = Math.max(0, val)
-          const diff = Math.round((phys - item.stockTheorique) * 1000) / 1000
-          const prod = products.find((p) => p.id === productId)
-          const unitCost = prod?.cost_price || 0
-          return {
-            ...item,
-            stockPhysique: phys,
-            ecart: diff,
-            valeurEcart: Math.round(diff * unitCost)
-          }
+        if (item.productId !== productId) return item
+        const prod = products.find((p) => p.id === productId)
+        const nextMag = location === 'magasin' ? safeVal : item.stockPhysiqueMagasin
+        const nextVen = location === 'vente' ? safeVal : item.stockPhysiqueVente
+        const calc = computeDoubleLocationInventoryLine(
+          prod || {
+            id: item.productId,
+            cost_price: item.prixAchatUcd,
+            coef: item.coef,
+            stock_magasin: item.stockTheoriqueMagasin,
+            stock_vente: item.stockTheoriqueVente,
+            sector_meta: { price_achat_uv_ttc: item.prixAchatUv },
+          },
+          nextMag,
+          nextVen,
+          item.stockTheoriqueMagasin,
+          item.stockTheoriqueVente
+        )
+        return {
+          ...item,
+          stockPhysiqueMagasin: calc.stockPhysiqueMagasin,
+          stockPhysiqueVente: calc.stockPhysiqueVente,
+          ecartMagasin: calc.ecartMagasin,
+          ecartVente: calc.ecartVente,
+          ecartTotal: calc.ecartTotal,
+          valeurEcartMagasin: calc.valeurEcartMagasin,
+          valeurEcartVente: calc.valeurEcartVente,
+          valeurEcart: calc.valeurEcart,
         }
-        return item
       })
     )
   }
 
   const handleObservationChange = (productId: string, val: string) => {
+    dirtyInventoryIdsRef.current.add(productId)
     setInventoryList((prev) =>
       prev.map((item) => (item.productId === productId ? { ...item, observation: val } : item))
     )
   }
 
+  const handleResetInventoryToTheoretical = async () => {
+    if (dirtyInventoryIdsRef.current.size > 0) {
+      const ok = await showConfirm(
+        'Réinitialiser toutes les quantités saisies aux stocks théoriques de la base de données ?',
+        'Réinitialiser la saisie'
+      )
+      if (!ok) return
+    }
+    dirtyInventoryIdsRef.current.clear()
+    await loadData()
+    toast.info('Inventaire actualisé', 'Les stocks théoriques réels de la base de données ont été rechargés.')
+  }
+
+  const filteredInventoryList = useMemo(() => {
+    const q = inventorySearch.toLowerCase().trim()
+    return inventoryList.filter((item) => {
+      const matchSearch = !q || item.code.toLowerCase().includes(q) || item.name.toLowerCase().includes(q)
+      const hasDiff = item.ecartMagasin !== 0 || item.ecartVente !== 0
+      const matchFilter =
+        inventoryFilter === 'ALL' ||
+        (inventoryFilter === 'WITH_DIFF' && hasDiff) ||
+        (inventoryFilter === 'CONFORME' && !hasDiff)
+      return matchSearch && matchFilter
+    })
+  }, [inventoryList, inventorySearch, inventoryFilter])
+
+  const inventoryTotals = useMemo(() => {
+    const round3 = (n: number) => Math.round(n * 1000) / 1000
+    let totalTheoMagasin = 0
+    let totalTheoVente = 0
+    let totalPhysMagasin = 0
+    let totalPhysVente = 0
+    let totalEcartMagasin = 0
+    let totalEcartVente = 0
+    let totalEcartTotal = 0
+    let totalValeurEcartMagasin = 0
+    let totalValeurEcartVente = 0
+    let totalValeurEcart = 0
+    let totalTheoreticalValue = 0
+    let totalPhysicalValue = 0
+    let itemsWithDiffCount = 0
+
+    for (const item of inventoryList) {
+      totalTheoMagasin += item.stockTheoriqueMagasin
+      totalTheoVente += item.stockTheoriqueVente
+      totalPhysMagasin += item.stockPhysiqueMagasin
+      totalPhysVente += item.stockPhysiqueVente
+      totalEcartMagasin += item.ecartMagasin
+      totalEcartVente += item.ecartVente
+      totalEcartTotal += item.ecartTotal
+      totalValeurEcartMagasin += item.valeurEcartMagasin
+      totalValeurEcartVente += item.valeurEcartVente
+      totalValeurEcart += item.valeurEcart
+      totalTheoreticalValue += item.stockTheoriqueMagasin * item.prixAchatUcd + item.stockTheoriqueVente * item.prixAchatUv
+      totalPhysicalValue += item.stockPhysiqueMagasin * item.prixAchatUcd + item.stockPhysiqueVente * item.prixAchatUv
+      if (item.ecartMagasin !== 0 || item.ecartVente !== 0) itemsWithDiffCount++
+    }
+
+    return {
+      totalTheoMagasin: round3(totalTheoMagasin),
+      totalTheoVente: round3(totalTheoVente),
+      totalPhysMagasin: round3(totalPhysMagasin),
+      totalPhysVente: round3(totalPhysVente),
+      totalEcartMagasin: round3(totalEcartMagasin),
+      totalEcartVente: round3(totalEcartVente),
+      totalEcartTotal: round3(totalEcartTotal),
+      totalValeurEcartMagasin: Math.round(totalValeurEcartMagasin),
+      totalValeurEcartVente: Math.round(totalValeurEcartVente),
+      totalValeurEcart: Math.round(totalValeurEcart),
+      totalTheoreticalValue: Math.round(totalTheoreticalValue),
+      totalPhysicalValue: Math.round(totalPhysicalValue),
+      itemsWithDiffCount,
+    }
+  }, [inventoryList])
+
   const handleValidateInventory = async () => {
+    if (isValidatingInventory || inventoryList.length === 0) return
+
+    const nbDiff = inventoryTotals.itemsWithDiffCount
+    const confirmed = await showConfirm(
+      nbDiff > 0
+        ? `Confirmez-vous la validation de l'inventaire sur ${inventoryList.length} article(s) (${nbDiff} article(s) avec écart, valeur nette ${fmt(inventoryTotals.totalValeurEcart)}) ? Chaque emplacement (Magasin & Vente) sera régularisé indépendamment.`
+        : `Tous les articles (${inventoryList.length}) sont conformes aux stocks théoriques. Confirmez-vous l'archivage de cet inventaire physique ?`,
+      'Validation d’inventaire physique'
+    )
+    if (!confirmed) return
+
+    setIsValidatingInventory(true)
     try {
-      // Mettre à jour chaque produit réaligné
+      const activeSectorCanon = canonicalSectorSlug(currentSectorSlug || getActiveSectorSlug())
+      const activeSiteId = getScopedSiteId(activeSectorCanon) || 'default'
+      const invNum = `INV-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`
+      const nowIso = new Date().toISOString()
+
+      // Régulariser indépendamment chaque emplacement (Magasin UCD & Vente UV)
       for (const item of inventoryList) {
-        if (item.ecart !== 0) {
-          const prod = products.find((p) => p.id === item.productId)
-          if (prod) {
-            const newVente = Math.max(0, item.stockPhysique - prod.stock_magasin)
-            const currentMeta = prod.sector_meta || {}
-            const updatedMeta = {
-              ...currentMeta,
-              stock_vente: newVente
-            }
+        if (item.ecartMagasin === 0 && item.ecartVente === 0) continue
+        const prod = products.find((p) => p.id === item.productId)
+        if (!prod) continue
 
-            let updRes = await supabase
-              .from('products')
-              .update({ stock_vente: newVente, sector_meta: updatedMeta })
-              .eq('id', prod.id)
+        const newMagasin = item.ecartMagasin !== 0
+          ? Math.max(0, Math.round(item.stockPhysiqueMagasin * 1000) / 1000)
+          : prod.stock_magasin
+        const newVente = item.ecartVente !== 0
+          ? Math.max(0, Math.round(item.stockPhysiqueVente * 1000) / 1000)
+          : prod.stock_vente
 
-            if (updRes.error && updRes.error.code === 'PGRST204') {
-              updRes = await supabase
-                .from('products')
-                .update({ sector_meta: updatedMeta })
-                .eq('id', prod.id)
-            }
-          }
+        const currentMeta = prod.sector_meta || {}
+        const updatedMeta = {
+          ...currentMeta,
+          stock_magasin: newMagasin,
+          stock_vente: newVente,
+        }
+
+        let updRes = await supabase
+          .from('products')
+          .update({
+            stock_magasin: newMagasin,
+            stock_vente: newVente,
+            sector_meta: updatedMeta,
+            updated_at: nowIso,
+          })
+          .eq('id', prod.id)
+          .eq('company_id', company?.id || companyId)
+
+        if (updRes.error && updRes.error.code === 'PGRST204') {
+          updRes = await supabase
+            .from('products')
+            .update({ sector_meta: updatedMeta })
+            .eq('id', prod.id)
+            .eq('company_id', company?.id || companyId)
+        }
+        if (updRes.error) throw updRes.error
+
+        // Journaliser séparément le mouvement de régularisation pour chaque emplacement impacté
+        if (item.ecartMagasin !== 0 && company?.id) {
+          try {
+            await supabase.from('stock_movements').insert({
+              company_id: company.id,
+              product_id: prod.id,
+              movement_type: 'INVENTAIRE',
+              reference_type: 'inventory_magasin',
+              reference_number: invNum,
+              quantity: Math.abs(item.ecartMagasin),
+              previous_stock: item.stockTheoriqueMagasin,
+              new_stock: newMagasin,
+              unit_cost: item.prixAchatUcd,
+              total_cost: Math.abs(item.valeurEcartMagasin),
+              unit: item.ucdUnit,
+              sector_slug: activeSectorCanon,
+              notes: `Régularisation inventaire MAGASIN (${item.ucdUnit}) : théorique ${item.stockTheoriqueMagasin} -> compté ${newMagasin} (${item.ecartMagasin > 0 ? '+' : ''}${item.ecartMagasin})${item.observation ? ` • ${item.observation}` : ''}`,
+            })
+          } catch (_) {}
+        }
+
+        if (item.ecartVente !== 0 && company?.id) {
+          try {
+            await supabase.from('stock_movements').insert({
+              company_id: company.id,
+              product_id: prod.id,
+              movement_type: 'INVENTAIRE',
+              reference_type: 'inventory_vente',
+              reference_number: invNum,
+              quantity: Math.abs(item.ecartVente),
+              previous_stock: item.stockTheoriqueVente,
+              new_stock: newVente,
+              unit_cost: item.prixAchatUv,
+              total_cost: Math.abs(item.valeurEcartVente),
+              unit: item.uvUnit,
+              sector_slug: activeSectorCanon,
+              notes: `Régularisation inventaire VENTE (${item.uvUnit}) : théorique ${item.stockTheoriqueVente} -> compté ${newVente} (${item.ecartVente > 0 ? '+' : ''}${item.ecartVente})${item.observation ? ` • ${item.observation}` : ''}`,
+            })
+          } catch (_) {}
         }
       }
 
-      await loadData()
-      const totalEcarts = inventoryList.reduce((s, i) => s + i.valeurEcart, 0)
+      const validatorName = user?.full_name || user?.username || 'Responsable Stock'
+      const totalEcarts = inventoryTotals.totalValeurEcart
+      const payloadNotes = {
+        sector_slug: activeSectorCanon,
+        site_id: activeSiteId,
+        circuit: isRestaurant ? circuitStock : undefined,
+        validated_by_name: validatorName,
+        inventory_number: invNum,
+        summary: {
+          totalTheoMagasin: inventoryTotals.totalTheoMagasin,
+          totalTheoVente: inventoryTotals.totalTheoVente,
+          totalPhysMagasin: inventoryTotals.totalPhysMagasin,
+          totalPhysVente: inventoryTotals.totalPhysVente,
+          totalEcartMagasin: inventoryTotals.totalEcartMagasin,
+          totalEcartVente: inventoryTotals.totalEcartVente,
+          totalEcartTotal: inventoryTotals.totalEcartTotal,
+          totalValeurEcartMagasin: inventoryTotals.totalValeurEcartMagasin,
+          totalValeurEcartVente: inventoryTotals.totalValeurEcartVente,
+          totalValeurEcart: totalEcarts,
+          itemsWithDiffCount: inventoryTotals.itemsWithDiffCount,
+        },
+        items: JSON.parse(JSON.stringify(inventoryList)),
+      }
 
       // Archiver la fiche d'inventaire dans Supabase inventory_sessions
       let createdId = `inv-${Date.now()}`
       if (company?.id) {
         try {
-          const invNum = `INV-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`
           const { data: dbInv } = await supabase
             .from('inventory_sessions')
             .insert({
               company_id: company.id,
               inventory_number: invNum,
               status: 'valide',
+              total_theoretical_value: inventoryTotals.totalTheoreticalValue,
+              total_physical_value: inventoryTotals.totalPhysicalValue,
               total_discrepancy_value: totalEcarts,
-              notes: JSON.stringify(inventoryList),
-              validated_at: new Date().toISOString()
+              notes: JSON.stringify(payloadNotes),
+              validated_at: nowIso,
             })
             .select()
             .maybeSingle()
@@ -890,23 +1187,49 @@ export const StocksPage: React.FC<StocksPageProps> = ({
         }
       }
 
+      await logAuditEvent({
+        companyId: company?.id,
+        userId: user?.id,
+        userName: validatorName,
+        userRole: user?.role,
+        action: 'VALIDATION_INVENTAIRE_DOUBLE_STOCK',
+        module: 'STOCKS',
+        sector: activeSectorCanon.toUpperCase(),
+        entityName: 'inventory_sessions',
+        entityId: createdId,
+        description: `Inventaire ${invNum} validé (${inventoryList.length} articles, ${nbDiff} écart(s), Magasin: ${inventoryTotals.totalEcartMagasin}, Vente: ${inventoryTotals.totalEcartVente}, Valeur nette: ${fmt(totalEcarts)})`,
+      })
+
       const newRecord: InventoryHistoryRecord = {
         id: createdId,
-        date: new Date().toISOString(),
-        validated_by: user?.full_name || 'Responsable Stock',
+        inventory_number: invNum,
+        date: nowIso,
+        validated_by: validatorName,
+        sector_slug: activeSectorCanon,
+        site_id: activeSiteId,
+        circuit: isRestaurant ? circuitStock : undefined,
         items_count: inventoryList.length,
+        total_ecart_magasin: inventoryTotals.totalEcartMagasin,
+        total_ecart_vente: inventoryTotals.totalEcartVente,
+        total_ecart_total: inventoryTotals.totalEcartTotal,
         total_ecart_valeur: totalEcarts,
-        items: JSON.parse(JSON.stringify(inventoryList))
+        total_theoretical_value: inventoryTotals.totalTheoreticalValue,
+        total_physical_value: inventoryTotals.totalPhysicalValue,
+        items: JSON.parse(JSON.stringify(inventoryList)),
       }
-      const updatedHistory = [newRecord, ...inventoryHistory]
-      setInventoryHistory(updatedHistory)
+
+      dirtyInventoryIdsRef.current.clear()
+      setInventoryHistory((prev) => [newRecord, ...prev])
+      await loadData()
 
       toast.success(
-        'Inventaire validé !',
-        `Stock réaligné avec succès. Écart net valorisé : ${fmt(totalEcarts)}. Fiche archivée avec observations.`
+        'Inventaire validé et stocks régularisés !',
+        `Magasin et Vente mis à jour indépendamment. Écart net valorisé : ${fmt(totalEcarts)}. Archive ${invNum} enregistrée.`
       )
     } catch (err: any) {
       toast.error('Erreur inventaire', err.message)
+    } finally {
+      setIsValidatingInventory(false)
     }
   }
 
@@ -1418,78 +1741,392 @@ export const StocksPage: React.FC<StocksPageProps> = ({
       )}
 
       {activeTab === 'inventaire' && (
-        /* ── TAB 2 : INVENTAIRE PHYSIQUE & AJUSTEMENTS ───────────────────────── */
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        /* ── TAB 2 : INVENTAIRE PHYSIQUE DOUBLE EMPLACEMENT (MAGASIN + VENTE) ── */
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 sm:p-5 space-y-5">
+          {/* En-tête & Actions */}
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-4 border-b border-slate-100">
             <div>
-              <h3 className="font-bold text-sm text-slate-900">Saisie d'Inventaire Physique</h3>
-              <p className="text-xs text-slate-500">Saisissez les quantités réellement comptées. L'ERP calcule l'écart et régularise.</p>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="font-extrabold text-base text-slate-900 flex items-center gap-2">
+                  <ClipboardCheck className="w-5 h-5 text-emerald-600" />
+                  Saisie d&apos;inventaire physique
+                </h3>
+                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-indigo-50 text-indigo-700 border border-indigo-200">
+                  Double Emplacement : Magasin (UCD) &amp; Vente (POS)
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 mt-1">
+                Contrôlez séparément la réserve Magasin et le rayon Vente. Chaque emplacement est calculé, valorisé au coût d&apos;achat approprié et régularisé indépendamment.
+              </p>
             </div>
-            <button
-              onClick={handleValidateInventory}
-              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm"
-            >
-              <Check className="w-4 h-4" /> Valider l'Inventaire & Régulariser
-            </button>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleResetInventoryToTheoretical}
+                disabled={isValidatingInventory}
+                className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition flex items-center gap-1.5 border border-slate-200 cursor-pointer disabled:opacity-50"
+                title="Recharger les quantités théoriques réelles depuis la base de données"
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> Actualiser théoriques
+              </button>
+              <button
+                type="button"
+                onClick={handleValidateInventory}
+                disabled={isValidatingInventory || inventoryList.length === 0}
+                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-md shadow-emerald-600/20 cursor-pointer disabled:opacity-50"
+              >
+                {isValidatingInventory ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin" /> Régularisation en cours...
+                  </>
+                ) : (
+                  <>
+                    <Check className="w-4 h-4" /> Valider l&apos;inventaire et régulariser
+                  </>
+                )}
+              </button>
+            </div>
           </div>
 
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
-                <tr>
-                  <th className="p-3">Code</th>
-                  <th className="p-3">Désignation</th>
-                  <th className="p-3 text-center">Stock Théorique</th>
-                  <th className="p-3 text-center bg-amber-50/70 text-amber-900">Stock Physique Compté</th>
-                  <th className="p-3 text-center">Écart (Qté)</th>
-                  <th className="p-3 text-right">Valeur Écart (FCFA)</th>
-                  <th className="p-3">Observation</th>
+          {/* Cartes de synthèse en direct */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">Articles contrôlés</span>
+              <p className="text-lg font-black text-slate-900 font-mono mt-0.5">{inventoryList.length}</p>
+              <span className="text-[11px] text-slate-500">
+                <strong className={inventoryTotals.itemsWithDiffCount > 0 ? 'text-amber-700' : 'text-emerald-700'}>
+                  {inventoryTotals.itemsWithDiffCount}
+                </strong> avec écart détecté
+              </span>
+            </div>
+
+            <div className="p-3 rounded-2xl bg-indigo-50/70 border border-indigo-200">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-800 block">Écart Net Magasin (UCD)</span>
+              <p className={clsx(
+                'text-lg font-black font-mono mt-0.5',
+                inventoryTotals.totalEcartMagasin > 0 ? 'text-emerald-700' : inventoryTotals.totalEcartMagasin < 0 ? 'text-rose-700' : 'text-indigo-950'
+              )}>
+                {inventoryTotals.totalEcartMagasin > 0 ? `+${inventoryTotals.totalEcartMagasin}` : inventoryTotals.totalEcartMagasin}
+              </p>
+              <span className="text-[11px] text-indigo-700 font-mono">
+                Val. écart : {fmt(inventoryTotals.totalValeurEcartMagasin)}
+              </span>
+            </div>
+
+            <div className="p-3 rounded-2xl bg-emerald-50/70 border border-emerald-200">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 block">Écart Net Vente (POS)</span>
+              <p className={clsx(
+                'text-lg font-black font-mono mt-0.5',
+                inventoryTotals.totalEcartVente > 0 ? 'text-emerald-700' : inventoryTotals.totalEcartVente < 0 ? 'text-rose-700' : 'text-emerald-950'
+              )}>
+                {inventoryTotals.totalEcartVente > 0 ? `+${inventoryTotals.totalEcartVente}` : inventoryTotals.totalEcartVente}
+              </p>
+              <span className="text-[11px] text-emerald-700 font-mono">
+                Val. écart : {fmt(inventoryTotals.totalValeurEcartVente)}
+              </span>
+            </div>
+
+            <div className={clsx(
+              'p-3 rounded-2xl border',
+              inventoryTotals.totalValeurEcart < 0
+                ? 'bg-rose-50/80 border-rose-200'
+                : inventoryTotals.totalValeurEcart > 0
+                ? 'bg-emerald-50/80 border-emerald-200'
+                : 'bg-slate-50 border-slate-200'
+            )}>
+              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600 block">Valeur Nette des Écarts</span>
+              <p className={clsx(
+                'text-lg font-black font-mono mt-0.5',
+                inventoryTotals.totalValeurEcart < 0 ? 'text-rose-700' : inventoryTotals.totalValeurEcart > 0 ? 'text-emerald-700' : 'text-slate-900'
+              )}>
+                {inventoryTotals.totalValeurEcart > 0 ? `+${fmt(inventoryTotals.totalValeurEcart)}` : fmt(inventoryTotals.totalValeurEcart)}
+              </p>
+              <span className="text-[11px] text-slate-500">Valorisation au coût d&apos;achat réel</span>
+            </div>
+          </div>
+
+          {/* Barre de recherche et filtres d'inventaire */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="relative flex-1 max-w-sm">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+              <input
+                type="text"
+                placeholder="Filtrer un article (code ou désignation)..."
+                value={inventorySearch}
+                onChange={(e) => setInventorySearch(e.target.value)}
+                className="w-full pl-9 pr-3 py-1.5 border border-slate-200 rounded-xl text-xs focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+              />
+            </div>
+
+            <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl text-[11px] font-bold text-slate-600">
+              <button
+                type="button"
+                onClick={() => setInventoryFilter('ALL')}
+                className={clsx('px-3 py-1 rounded-lg transition cursor-pointer', inventoryFilter === 'ALL' ? 'bg-white text-slate-900 shadow-sm' : 'hover:text-slate-900')}
+              >
+                Tous ({inventoryList.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setInventoryFilter('WITH_DIFF')}
+                className={clsx('px-3 py-1 rounded-lg transition cursor-pointer', inventoryFilter === 'WITH_DIFF' ? 'bg-white text-amber-800 shadow-sm' : 'hover:text-amber-800')}
+              >
+                Avec écarts ({inventoryTotals.itemsWithDiffCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setInventoryFilter('CONFORME')}
+                className={clsx('px-3 py-1 rounded-lg transition cursor-pointer', inventoryFilter === 'CONFORME' ? 'bg-white text-emerald-700 shadow-sm' : 'hover:text-emerald-700')}
+              >
+                Conformes ({inventoryList.length - inventoryTotals.itemsWithDiffCount})
+              </button>
+            </div>
+          </div>
+
+          {/* Tableau professionnel à double emplacement */}
+          <div className="overflow-x-auto rounded-2xl border border-slate-200">
+            <table className="w-full text-left text-xs border-collapse">
+              <thead>
+                {/* Ligne 1 : Regroupements visuels */}
+                <tr className="text-[10px] font-black uppercase tracking-wider border-b border-slate-200">
+                  <th colSpan={3} className="px-3 py-2 bg-slate-100 text-slate-700 border-r border-slate-200">
+                    Identification Article
+                  </th>
+                  <th colSpan={2} className="px-3 py-2 text-center bg-slate-200/80 text-slate-800 border-r border-slate-300">
+                    STOCK THÉORIQUE (BDD)
+                  </th>
+                  <th colSpan={2} className="px-3 py-2 text-center bg-amber-100/90 text-amber-950 border-r border-amber-200">
+                    STOCK PHYSIQUE COMPTÉ
+                  </th>
+                  <th colSpan={4} className="px-3 py-2 text-center bg-slate-100 text-slate-800 border-r border-slate-200">
+                    ÉCARTS &amp; VALORISATION (COÛT D&apos;ACHAT)
+                  </th>
+                  <th className="px-3 py-2 bg-slate-100 text-slate-700">
+                    Suivi
+                  </th>
+                </tr>
+
+                {/* Ligne 2 : Les 12 colonnes obligatoires */}
+                <tr className="bg-slate-50 text-slate-700 font-bold border-b-2 border-slate-200 text-[11px]">
+                  <th className="p-2.5 whitespace-nowrap">Code article</th>
+                  <th className="p-2.5 min-w-[180px]">Désignation</th>
+                  <th className="p-2.5 whitespace-nowrap border-r border-slate-200">Unité</th>
+
+                  <th className="p-2.5 text-center bg-indigo-50/80 text-indigo-950 whitespace-nowrap">
+                    Stock théorique magasin
+                  </th>
+                  <th className="p-2.5 text-center bg-emerald-50/80 text-emerald-950 whitespace-nowrap border-r border-slate-300">
+                    Stock théorique vente
+                  </th>
+
+                  <th className="p-2.5 text-center bg-indigo-100/60 text-indigo-950 whitespace-nowrap">
+                    Stock physique compté magasin
+                  </th>
+                  <th className="p-2.5 text-center bg-emerald-100/60 text-emerald-950 whitespace-nowrap border-r border-amber-200">
+                    Stock physique compté vente
+                  </th>
+
+                  <th className="p-2.5 text-center bg-indigo-50/50 text-indigo-900 whitespace-nowrap">
+                    Écart magasin
+                  </th>
+                  <th className="p-2.5 text-center bg-emerald-50/50 text-emerald-900 whitespace-nowrap">
+                    Écart vente
+                  </th>
+                  <th className="p-2.5 text-center bg-slate-100/80 text-slate-900 whitespace-nowrap">
+                    Écart total
+                  </th>
+                  <th className="p-2.5 text-right bg-slate-100/80 text-slate-900 whitespace-nowrap border-r border-slate-200">
+                    Valeur de l&apos;écart
+                  </th>
+
+                  <th className="p-2.5 min-w-[170px]">Observation</th>
                 </tr>
               </thead>
+
               <tbody className="divide-y divide-slate-100 font-mono">
-                {inventoryList.map((item) => (
-                  <tr key={item.productId} className="hover:bg-slate-50/80 transition">
-                    <td className="p-3 font-bold text-slate-900">{item.code}</td>
-                    <td className="p-3 font-sans font-medium text-slate-800">{item.name}</td>
-                    <td className="p-3 text-center font-bold text-slate-600">{item.stockTheorique}</td>
-                    <td className="p-3 text-center bg-amber-50/40">
-                      <input
-                        type="number"
-                        step="any"
-                        min="0"
-                        value={item.stockPhysique}
-                        onChange={(e) => handlePhysicalStockChange(item.productId, Number(e.target.value))}
-                        className="w-24 p-1 text-center font-bold font-mono border border-slate-300 rounded-lg text-xs focus:ring-1 focus:ring-amber-500"
-                      />
-                    </td>
-                    <td className="p-3 text-center font-bold">
-                      <span className={clsx(
-                        'px-2 py-0.5 rounded-full text-xs',
-                        item.ecart === 0 ? 'bg-slate-100 text-slate-600' :
-                        item.ecart > 0 ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-800'
-                      )}>
-                        {item.ecart > 0 ? `+${item.ecart}` : item.ecart}
-                      </span>
-                    </td>
-                    <td className={clsx('p-3 text-right font-bold', item.valeurEcart < 0 ? 'text-red-600' : item.valeurEcart > 0 ? 'text-emerald-600' : 'text-slate-500')}>
-                      {fmt(item.valeurEcart)}
-                    </td>
-                    <td className="p-3 font-sans">
-                      <input
-                        type="text"
-                        placeholder="Remarque (perte, casse, vol, périmé...)"
-                        value={item.observation || ''}
-                        onChange={(e) => handleObservationChange(item.productId, e.target.value)}
-                        className="w-full min-w-[160px] p-1.5 border border-slate-200 rounded-lg text-xs focus:ring-1 focus:ring-emerald-500 bg-white"
-                      />
+                {filteredInventoryList.length === 0 ? (
+                  <tr>
+                    <td colSpan={12} className="p-8 text-center text-slate-400 font-sans">
+                      Aucun article ne correspond aux critères d&apos;inventaire.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  filteredInventoryList.map((item) => {
+                    const hasMagDiff = item.ecartMagasin !== 0
+                    const hasVenDiff = item.ecartVente !== 0
+                    const hasAnyDiff = hasMagDiff || hasVenDiff
+
+                    const renderEcartBadge = (val: number) => (
+                      <span
+                        className={clsx(
+                          'inline-flex items-center justify-center min-w-[44px] px-2 py-0.5 rounded-full text-[11px] font-black',
+                          val === 0
+                            ? 'bg-slate-100 text-slate-500'
+                            : val > 0
+                            ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                            : 'bg-rose-100 text-rose-800 border border-rose-200'
+                        )}
+                      >
+                        {val > 0 ? `+${val}` : val}
+                      </span>
+                    )
+
+                    return (
+                      <tr
+                        key={item.productId}
+                        className={clsx(
+                          'transition hover:bg-slate-50/90',
+                          hasAnyDiff && (item.valeurEcart < 0 ? 'bg-rose-50/25' : 'bg-emerald-50/20')
+                        )}
+                      >
+                        <td className="p-2.5 font-bold text-slate-900 whitespace-nowrap">{item.code}</td>
+                        <td className="p-2.5 font-sans">
+                          <div className="font-semibold text-slate-900 leading-snug">{item.name}</div>
+                          {item.coef > 1 && (
+                            <span className="text-[10px] text-slate-400 font-mono">
+                              1 {item.ucdUnit} = {item.coef} {item.uvUnit}
+                            </span>
+                          )}
+                        </td>
+                        <td className="p-2.5 font-sans text-[11px] text-slate-600 border-r border-slate-200 whitespace-nowrap">
+                          <span className="text-indigo-700 font-semibold">{item.ucdUnit}</span>
+                          <span className="text-slate-400 mx-1">/</span>
+                          <span className="text-emerald-700 font-semibold">{item.uvUnit}</span>
+                        </td>
+
+                        {/* STOCK THÉORIQUE */}
+                        <td className="p-2.5 text-center font-bold text-indigo-900 bg-indigo-50/30 whitespace-nowrap">
+                          {item.stockTheoriqueMagasin} <span className="text-[10px] font-sans font-normal text-indigo-600">{item.ucdUnit}</span>
+                        </td>
+                        <td className="p-2.5 text-center font-bold text-emerald-900 bg-emerald-50/30 border-r border-slate-200 whitespace-nowrap">
+                          {item.stockTheoriqueVente} <span className="text-[10px] font-sans font-normal text-emerald-600">{item.uvUnit}</span>
+                        </td>
+
+                        {/* STOCK PHYSIQUE COMPTÉ (CHAMPS DE SAISIE) */}
+                        <td className="p-2 text-center bg-indigo-50/50">
+                          <input
+                            type="number"
+                            inputMode="decimal"
+                            step="any"
+                            min="0"
+                            aria-label={`Stock physique magasin ${item.name}`}
+                            value={item.stockPhysiqueMagasin}
+                            onFocus={(e) => e.target.select()}
+                            onChange={(e) => handlePhysicalStockChange(item.productId, 'magasin', Number(e.target.value))}
+                            className={clsx(
+                              'w-20 sm:w-24 px-2 py-1.5 text-center font-black font-mono rounded-xl text-xs border transition focus:outline-none focus:ring-2',
+                              hasMagDiff
+                                ? 'bg-white border-indigo-400 text-indigo-900 focus:ring-indigo-500 shadow-sm'
+                                : 'bg-white border-slate-300 text-slate-800 focus:ring-indigo-500'
+                            )}
+                          />
+                        </td>
+                        <td className="p-2 text-center bg-emerald-50/50 border-r border-amber-200/70">
+                          <input
+                            type="number"
+                            inputMode="decimal"
+                            step="any"
+                            min="0"
+                            aria-label={`Stock physique vente ${item.name}`}
+                            value={item.stockPhysiqueVente}
+                            onFocus={(e) => e.target.select()}
+                            onChange={(e) => handlePhysicalStockChange(item.productId, 'vente', Number(e.target.value))}
+                            className={clsx(
+                              'w-20 sm:w-24 px-2 py-1.5 text-center font-black font-mono rounded-xl text-xs border transition focus:outline-none focus:ring-2',
+                              hasVenDiff
+                                ? 'bg-white border-emerald-400 text-emerald-900 focus:ring-emerald-500 shadow-sm'
+                                : 'bg-white border-slate-300 text-slate-800 focus:ring-emerald-500'
+                            )}
+                          />
+                        </td>
+
+                        {/* ÉCARTS & VALORISATION */}
+                        <td className="p-2.5 text-center bg-indigo-50/20">{renderEcartBadge(item.ecartMagasin)}</td>
+                        <td className="p-2.5 text-center bg-emerald-50/20">{renderEcartBadge(item.ecartVente)}</td>
+                        <td className="p-2.5 text-center">{renderEcartBadge(item.ecartTotal)}</td>
+                        <td
+                          className={clsx(
+                            'p-2.5 text-right font-black border-r border-slate-200 whitespace-nowrap',
+                            item.valeurEcart < 0
+                              ? 'text-rose-700'
+                              : item.valeurEcart > 0
+                              ? 'text-emerald-700'
+                              : 'text-slate-500'
+                          )}
+                        >
+                          {item.valeurEcart > 0 ? `+${fmt(item.valeurEcart)}` : fmt(item.valeurEcart)}
+                        </td>
+
+                        {/* OBSERVATION */}
+                        <td className="p-2 font-sans">
+                          <input
+                            type="text"
+                            placeholder="Perte, casse, vol, périmé..."
+                            value={item.observation || ''}
+                            onChange={(e) => handleObservationChange(item.productId, e.target.value)}
+                            className="w-full min-w-[160px] px-2.5 py-1.5 border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white"
+                          />
+                        </td>
+                      </tr>
+                    )
+                  })
+                )}
               </tbody>
+
+              {/* TOTAUX GÉNÉRAUX EN BAS DU TABLEAU */}
+              {inventoryList.length > 0 && (
+                <tfoot className="bg-slate-900 text-white font-mono text-xs border-t-2 border-slate-300">
+                  <tr>
+                    <td colSpan={3} className="p-3 font-sans font-black uppercase tracking-wider text-right border-r border-slate-700">
+                      Totaux Généraux ({inventoryList.length} articles) :
+                    </td>
+                    <td className="p-3 text-center font-black text-indigo-300">
+                      {inventoryTotals.totalTheoMagasin}
+                    </td>
+                    <td className="p-3 text-center font-black text-emerald-300 border-r border-slate-700">
+                      {inventoryTotals.totalTheoVente}
+                    </td>
+                    <td className="p-3 text-center font-black text-indigo-200">
+                      {inventoryTotals.totalPhysMagasin}
+                    </td>
+                    <td className="p-3 text-center font-black text-emerald-200 border-r border-slate-700">
+                      {inventoryTotals.totalPhysVente}
+                    </td>
+                    <td className={clsx(
+                      'p-3 text-center font-black',
+                      inventoryTotals.totalEcartMagasin > 0 ? 'text-emerald-400' : inventoryTotals.totalEcartMagasin < 0 ? 'text-rose-400' : 'text-slate-300'
+                    )}>
+                      {inventoryTotals.totalEcartMagasin > 0 ? `+${inventoryTotals.totalEcartMagasin}` : inventoryTotals.totalEcartMagasin}
+                    </td>
+                    <td className={clsx(
+                      'p-3 text-center font-black',
+                      inventoryTotals.totalEcartVente > 0 ? 'text-emerald-400' : inventoryTotals.totalEcartVente < 0 ? 'text-rose-400' : 'text-slate-300'
+                    )}>
+                      {inventoryTotals.totalEcartVente > 0 ? `+${inventoryTotals.totalEcartVente}` : inventoryTotals.totalEcartVente}
+                    </td>
+                    <td className={clsx(
+                      'p-3 text-center font-black',
+                      inventoryTotals.totalEcartTotal > 0 ? 'text-emerald-400' : inventoryTotals.totalEcartTotal < 0 ? 'text-rose-400' : 'text-slate-300'
+                    )}>
+                      {inventoryTotals.totalEcartTotal > 0 ? `+${inventoryTotals.totalEcartTotal}` : inventoryTotals.totalEcartTotal}
+                    </td>
+                    <td className={clsx(
+                      'p-3 text-right font-black border-r border-slate-700 whitespace-nowrap',
+                      inventoryTotals.totalValeurEcart > 0 ? 'text-emerald-400' : inventoryTotals.totalValeurEcart < 0 ? 'text-rose-400' : 'text-white'
+                    )}>
+                      {inventoryTotals.totalValeurEcart > 0 ? `+${fmt(inventoryTotals.totalValeurEcart)}` : fmt(inventoryTotals.totalValeurEcart)}
+                    </td>
+                    <td className="p-3 font-sans text-[11px] text-slate-300">
+                      {inventoryTotals.itemsWithDiffCount} écart(s)
+                    </td>
+                  </tr>
+                </tfoot>
+              )}
             </table>
           </div>
 
-          {/* ── HISTORIQUE DES INVENTAIRES PASSÉS AVEC OPTION IMPRIMER ── */}
+          {/* ── HISTORIQUE DES INVENTAIRES PASSÉS AVEC CONSULTATION & IMPRESSION ── */}
           {inventoryHistory.length > 0 && (
             <div className="pt-6 border-t border-slate-200 mt-6 space-y-3">
               <div className="flex items-center justify-between">
@@ -1498,17 +2135,19 @@ export const StocksPage: React.FC<StocksPageProps> = ({
                     <ClipboardCheck className="w-4 h-4 text-emerald-600" />
                     Historique des Inventaires Passés ({inventoryHistory.length})
                   </h4>
-                  <p className="text-xs text-slate-500">Archives des contrôles physiques de stocks et observations consignées</p>
+                  <p className="text-xs text-slate-500">Archives des contrôles physiques double emplacement et observations consignées</p>
                 </div>
               </div>
 
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto rounded-2xl border border-slate-200">
                 <table className="w-full text-left text-xs">
                   <thead className="bg-slate-50 text-slate-700 font-bold border-b border-slate-200">
                     <tr>
-                      <th className="p-2.5">Date & Heure</th>
-                      <th className="p-2.5">Responsable</th>
+                      <th className="p-2.5">Date &amp; Heure</th>
+                      <th className="p-2.5">N° / Responsable</th>
                       <th className="p-2.5 text-center">Articles contrôlés</th>
+                      <th className="p-2.5 text-center">Écart Magasin</th>
+                      <th className="p-2.5 text-center">Écart Vente</th>
                       <th className="p-2.5 text-right">Écart Net Valorisé</th>
                       <th className="p-2.5 text-center">Action</th>
                     </tr>
@@ -1516,23 +2155,43 @@ export const StocksPage: React.FC<StocksPageProps> = ({
                   <tbody className="divide-y divide-slate-100 font-sans">
                     {inventoryHistory.map((hist) => (
                       <tr key={hist.id} className="hover:bg-slate-50 transition">
-                        <td className="p-2.5 font-mono font-semibold text-slate-900">
+                        <td className="p-2.5 font-mono font-semibold text-slate-900 whitespace-nowrap">
                           {new Date(hist.date).toLocaleString('fr-BJ')}
                         </td>
-                        <td className="p-2.5 text-slate-600">{hist.validated_by}</td>
+                        <td className="p-2.5 text-slate-700">
+                          <span className="font-semibold">{hist.validated_by}</span>
+                          {hist.inventory_number && (
+                            <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-mono text-[10px]">
+                              {hist.inventory_number}
+                            </span>
+                          )}
+                        </td>
                         <td className="p-2.5 text-center font-mono font-bold text-slate-700">{hist.items_count} réf</td>
                         <td className={clsx(
-                          'p-2.5 text-right font-mono font-bold',
-                          hist.total_ecart_valeur < 0 ? 'text-red-600' : hist.total_ecart_valeur > 0 ? 'text-emerald-600' : 'text-slate-500'
+                          'p-2.5 text-center font-mono font-bold',
+                          (hist.total_ecart_magasin || 0) < 0 ? 'text-rose-600' : (hist.total_ecart_magasin || 0) > 0 ? 'text-emerald-600' : 'text-slate-500'
                         )}>
-                          {fmt(hist.total_ecart_valeur)}
+                          {(hist.total_ecart_magasin || 0) > 0 ? `+${hist.total_ecart_magasin}` : (hist.total_ecart_magasin || 0)}
+                        </td>
+                        <td className={clsx(
+                          'p-2.5 text-center font-mono font-bold',
+                          (hist.total_ecart_vente || 0) < 0 ? 'text-rose-600' : (hist.total_ecart_vente || 0) > 0 ? 'text-emerald-600' : 'text-slate-500'
+                        )}>
+                          {(hist.total_ecart_vente || 0) > 0 ? `+${hist.total_ecart_vente}` : (hist.total_ecart_vente || 0)}
+                        </td>
+                        <td className={clsx(
+                          'p-2.5 text-right font-mono font-bold whitespace-nowrap',
+                          hist.total_ecart_valeur < 0 ? 'text-rose-600' : hist.total_ecart_valeur > 0 ? 'text-emerald-600' : 'text-slate-500'
+                        )}>
+                          {hist.total_ecart_valeur > 0 ? `+${fmt(hist.total_ecart_valeur)}` : fmt(hist.total_ecart_valeur)}
                         </td>
                         <td className="p-2.5 text-center">
                           <button
+                            type="button"
                             onClick={() => { setSelectedHistoryForPrint(hist); setShowHistoryPrintModal(true); }}
-                            className="px-3 py-1 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-[11px] font-bold transition flex items-center gap-1 mx-auto shadow-sm"
+                            className="px-3 py-1 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-[11px] font-bold transition flex items-center gap-1 mx-auto shadow-sm cursor-pointer"
                           >
-                            <Printer className="w-3 h-3" /> Imprimer
+                            <Printer className="w-3 h-3" /> Consulter / Imprimer
                           </button>
                         </td>
                       </tr>
@@ -2219,18 +2878,19 @@ export const StocksPage: React.FC<StocksPageProps> = ({
         </ModalPortal>
       )}
 
-      {/* ── MODAL IMPRESSION FICHE D'INVENTAIRE OFFICIELLE ────────────────────── */}
+      {/* ── MODAL IMPRESSION FICHE D'INVENTAIRE OFFICIELLE (DOUBLE EMPLACEMENT) ── */}
       <ModalPortal isOpen={showHistoryPrintModal} onClose={() => setShowHistoryPrintModal(false)} id="modal-inventory-print">
-        <div className="bg-white rounded-3xl shadow-2xl p-6 max-w-3xl w-full border border-slate-200 max-h-[92vh] overflow-y-auto">
+        <div className="bg-white rounded-3xl shadow-2xl p-6 max-w-5xl w-full border border-slate-200 max-h-[92vh] overflow-y-auto">
           <div className="flex justify-between items-center pb-3 border-b border-slate-100 mb-4">
             <div>
-              <h3 className="font-black text-slate-900 text-base">Fiche d'Inventaire Physique avec Observations</h3>
-              <p className="text-xs text-slate-500">Document d'audit et régularisation conforme SYSCOHADA</p>
+              <h3 className="font-black text-slate-900 text-base">Rapport Détaillé d&apos;Inventaire Physique (Double Emplacement)</h3>
+              <p className="text-xs text-slate-500">Document d&apos;audit Magasin (UCD) &amp; Vente (POS) conforme SYSCOHADA</p>
             </div>
             <div className="flex items-center gap-2">
               <button
+                type="button"
                 onClick={() => window.print()}
-                className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold flex items-center gap-1 shadow-sm"
+                className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold flex items-center gap-1 shadow-sm cursor-pointer"
               >
                 <Printer className="w-3.5 h-3.5" /> Imprimer
               </button>
@@ -2247,69 +2907,107 @@ export const StocksPage: React.FC<StocksPageProps> = ({
                   <h2 className="font-black uppercase text-base text-slate-900">{company?.name || 'ENTREPRISE'}</h2>
                   <p className="text-slate-500">IFU : {company?.ifu_number || 'Non renseigné'}</p>
                   <p className="text-slate-500">{company?.address || 'Bénin'}</p>
+                  {selectedHistoryForPrint.sector_slug && (
+                    <p className="text-[11px] font-bold text-indigo-700 mt-0.5 uppercase">
+                      Secteur : {selectedHistoryForPrint.sector_slug}
+                    </p>
+                  )}
                 </div>
                 <div className="text-right">
                   <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-200">
-                    FICHE D'INVENTAIRE PHYSIQUE
+                    {selectedHistoryForPrint.inventory_number || 'FICHE D’INVENTAIRE PHYSIQUE'}
                   </span>
                   <p className="font-bold text-slate-800 mt-1">Date : {new Date(selectedHistoryForPrint.date).toLocaleString('fr-BJ')}</p>
                   <p className="text-slate-500">Responsable : {selectedHistoryForPrint.validated_by}</p>
                 </div>
               </div>
 
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-100 font-bold text-slate-800 border-b border-slate-200">
-                  <tr>
-                    <th className="p-2">Code</th>
-                    <th className="p-2">Désignation</th>
-                    <th className="p-2 text-center">Théorique</th>
-                    <th className="p-2 text-center">Compté</th>
-                    <th className="p-2 text-center">Écart</th>
-                    <th className="p-2 text-right">Valeur Écart</th>
-                    <th className="p-2">Observation / Motif</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 font-mono">
-                  {selectedHistoryForPrint.items.map((it, idx) => (
-                    <tr key={idx} className="hover:bg-slate-50">
-                      <td className="p-2 font-bold text-slate-800">{it.code}</td>
-                      <td className="p-2 font-sans font-medium text-slate-800">{it.name}</td>
-                      <td className="p-2 text-center text-slate-600">{it.stockTheorique}</td>
-                      <td className="p-2 text-center font-bold text-slate-900">{it.stockPhysique}</td>
-                      <td className="p-2 text-center font-bold">
-                        <span className={clsx(
-                          'px-1.5 py-0.5 rounded text-[11px]',
-                          it.ecart === 0 ? 'text-slate-500' : it.ecart > 0 ? 'text-emerald-700' : 'text-red-700'
-                        )}>
-                          {it.ecart > 0 ? `+${it.ecart}` : it.ecart}
-                        </span>
-                      </td>
-                      <td className={clsx('p-2 text-right font-bold', it.valeurEcart < 0 ? 'text-red-600' : it.valeurEcart > 0 ? 'text-emerald-600' : 'text-slate-500')}>
-                        {fmt(it.valeurEcart)}
-                      </td>
-                      <td className="p-2 font-sans text-slate-600 italic">
-                        {it.observation || '—'}
-                      </td>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-[11px] border-collapse">
+                  <thead className="bg-slate-100 font-bold text-slate-800 border-b border-slate-200">
+                    <tr>
+                      <th className="p-2">Code</th>
+                      <th className="p-2">Désignation</th>
+                      <th className="p-2">Unité</th>
+                      <th className="p-2 text-center bg-indigo-50/70">Théo. Mag</th>
+                      <th className="p-2 text-center bg-emerald-50/70">Théo. Vente</th>
+                      <th className="p-2 text-center bg-indigo-100/50">Compté Mag</th>
+                      <th className="p-2 text-center bg-emerald-100/50">Compté Vente</th>
+                      <th className="p-2 text-center">Écart Mag</th>
+                      <th className="p-2 text-center">Écart Vente</th>
+                      <th className="p-2 text-center">Écart Total</th>
+                      <th className="p-2 text-right">Valeur Écart</th>
+                      <th className="p-2">Observation</th>
                     </tr>
-                  ))}
-                </tbody>
-                <tfoot className="bg-slate-100 font-black text-slate-900 border-t-2 border-slate-300">
-                  <tr>
-                    <td colSpan={5} className="p-2 text-right uppercase">Écart Net Global :</td>
-                    <td className="p-2 text-right font-mono">{fmt(selectedHistoryForPrint.total_ecart_valeur)}</td>
-                    <td className="p-2 text-slate-500 font-sans text-[11px]">{selectedHistoryForPrint.items_count} références</td>
-                  </tr>
-                </tfoot>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-mono">
+                    {selectedHistoryForPrint.items.map((it, idx) => {
+                      const ecMag = it.ecartMagasin ?? 0
+                      const ecVen = it.ecartVente ?? it.ecart ?? 0
+                      const ecTot = it.ecartTotal ?? (ecMag + ecVen)
+                      return (
+                        <tr key={idx} className="hover:bg-slate-50">
+                          <td className="p-2 font-bold text-slate-800 whitespace-nowrap">{it.code}</td>
+                          <td className="p-2 font-sans font-medium text-slate-800">{it.name}</td>
+                          <td className="p-2 font-sans text-slate-500 whitespace-nowrap">
+                            {it.ucdUnit || it.unit} / {it.uvUnit || it.unit}
+                          </td>
+                          <td className="p-2 text-center text-indigo-800">{it.stockTheoriqueMagasin ?? 0}</td>
+                          <td className="p-2 text-center text-emerald-800">{it.stockTheoriqueVente ?? it.stockTheorique ?? 0}</td>
+                          <td className="p-2 text-center font-bold text-indigo-950">{it.stockPhysiqueMagasin ?? 0}</td>
+                          <td className="p-2 text-center font-bold text-emerald-950">{it.stockPhysiqueVente ?? it.stockPhysique ?? 0}</td>
+                          <td className={clsx('p-2 text-center font-bold', ecMag > 0 ? 'text-emerald-700' : ecMag < 0 ? 'text-rose-700' : 'text-slate-500')}>
+                            {ecMag > 0 ? `+${ecMag}` : ecMag}
+                          </td>
+                          <td className={clsx('p-2 text-center font-bold', ecVen > 0 ? 'text-emerald-700' : ecVen < 0 ? 'text-rose-700' : 'text-slate-500')}>
+                            {ecVen > 0 ? `+${ecVen}` : ecVen}
+                          </td>
+                          <td className={clsx('p-2 text-center font-bold', ecTot > 0 ? 'text-emerald-700' : ecTot < 0 ? 'text-rose-700' : 'text-slate-500')}>
+                            {ecTot > 0 ? `+${ecTot}` : ecTot}
+                          </td>
+                          <td className={clsx('p-2 text-right font-bold whitespace-nowrap', it.valeurEcart < 0 ? 'text-rose-600' : it.valeurEcart > 0 ? 'text-emerald-600' : 'text-slate-500')}>
+                            {it.valeurEcart > 0 ? `+${fmt(it.valeurEcart)}` : fmt(it.valeurEcart)}
+                          </td>
+                          <td className="p-2 font-sans text-slate-600 italic">
+                            {it.observation || '—'}
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                  <tfoot className="bg-slate-100 font-black text-slate-900 border-t-2 border-slate-300">
+                    <tr>
+                      <td colSpan={7} className="p-2 text-right uppercase">Totaux Écarts :</td>
+                      <td className="p-2 text-center font-mono">
+                        {(selectedHistoryForPrint.total_ecart_magasin || 0) > 0
+                          ? `+${selectedHistoryForPrint.total_ecart_magasin}`
+                          : (selectedHistoryForPrint.total_ecart_magasin || 0)}
+                      </td>
+                      <td className="p-2 text-center font-mono">
+                        {(selectedHistoryForPrint.total_ecart_vente || 0) > 0
+                          ? `+${selectedHistoryForPrint.total_ecart_vente}`
+                          : (selectedHistoryForPrint.total_ecart_vente || 0)}
+                      </td>
+                      <td className="p-2 text-center font-mono">
+                        {(selectedHistoryForPrint.total_ecart_total || 0) > 0
+                          ? `+${selectedHistoryForPrint.total_ecart_total}`
+                          : (selectedHistoryForPrint.total_ecart_total || 0)}
+                      </td>
+                      <td className="p-2 text-right font-mono whitespace-nowrap">{fmt(selectedHistoryForPrint.total_ecart_valeur)}</td>
+                      <td className="p-2 text-slate-500 font-sans text-[11px]">{selectedHistoryForPrint.items_count} réf.</td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
 
               <div className="grid grid-cols-2 gap-8 pt-8 border-t border-slate-200 text-center">
                 <div className="space-y-12">
-                  <p className="font-bold text-slate-700">Le Responsable d'Inventaire</p>
-                  <p className="text-slate-400 italic text-[11px]">Signature & Date</p>
+                  <p className="font-bold text-slate-700">Le Responsable d&apos;Inventaire</p>
+                  <p className="text-slate-400 italic text-[11px]">Signature &amp; Date</p>
                 </div>
                 <div className="space-y-12">
                   <p className="font-bold text-slate-700">La Direction / Gérant</p>
-                  <p className="text-slate-400 italic text-[11px]">Signature & Cachet</p>
+                  <p className="text-slate-400 italic text-[11px]">Signature &amp; Cachet</p>
                 </div>
               </div>
             </div>

@@ -361,6 +361,82 @@ export function calculateStockValuation(products: ProductStockInput[]): StockVal
   }
 }
 
+export interface DoubleLocationInventoryCalculation {
+  stockTheoriqueMagasin: number
+  stockTheoriqueVente: number
+  stockPhysiqueMagasin: number
+  stockPhysiqueVente: number
+  ecartMagasin: number
+  ecartVente: number
+  ecartTotal: number
+  prixAchatUcd: number
+  prixAchatUv: number
+  valeurEcartMagasin: number
+  valeurEcartVente: number
+  valeurEcart: number
+  valeurTheoriqueAchat: number
+  valeurPhysiqueAchat: number
+}
+
+/**
+ * Calcule les écarts et la valorisation d'une ligne d'inventaire physique à double emplacement :
+ * - Écart magasin = Stock physique magasin - Stock théorique magasin (UCD)
+ * - Écart vente = Stock physique vente - Stock théorique vente (UV)
+ * - Écart total = Écart magasin + Écart vente
+ * - Valorisation au coût d'achat approprié de chaque emplacement (prixAchatUcd / prixAchatUv)
+ */
+export function computeDoubleLocationInventoryLine(
+  product: ProductStockInput,
+  stockPhysiqueMagasinInput: number,
+  stockPhysiqueVenteInput: number,
+  overrideTheoriqueMagasin?: number,
+  overrideTheoriqueVente?: number
+): DoubleLocationInventoryCalculation {
+  const details = getProductValuationDetails(product)
+  const round3 = (n: number) => Math.round(n * 1000) / 1000
+
+  const stockTheoriqueMagasin = round3(
+    Math.max(0, overrideTheoriqueMagasin ?? details.stockMagasin)
+  )
+  const stockTheoriqueVente = round3(
+    Math.max(0, overrideTheoriqueVente ?? details.stockVente)
+  )
+  const stockPhysiqueMagasin = round3(Math.max(0, safeNumber(stockPhysiqueMagasinInput, 0)))
+  const stockPhysiqueVente = round3(Math.max(0, safeNumber(stockPhysiqueVenteInput, 0)))
+
+  const ecartMagasin = round3(stockPhysiqueMagasin - stockTheoriqueMagasin)
+  const ecartVente = round3(stockPhysiqueVente - stockTheoriqueVente)
+  const ecartTotal = round3(ecartMagasin + ecartVente)
+
+  const valeurEcartMagasin = Math.round(ecartMagasin * details.prixAchatUcd)
+  const valeurEcartVente = Math.round(ecartVente * details.prixAchatUv)
+  const valeurEcart = Math.round(ecartMagasin * details.prixAchatUcd + ecartVente * details.prixAchatUv)
+
+  const valeurTheoriqueAchat = Math.round(
+    stockTheoriqueMagasin * details.prixAchatUcd + stockTheoriqueVente * details.prixAchatUv
+  )
+  const valeurPhysiqueAchat = Math.round(
+    stockPhysiqueMagasin * details.prixAchatUcd + stockPhysiqueVente * details.prixAchatUv
+  )
+
+  return {
+    stockTheoriqueMagasin,
+    stockTheoriqueVente,
+    stockPhysiqueMagasin,
+    stockPhysiqueVente,
+    ecartMagasin,
+    ecartVente,
+    ecartTotal,
+    prixAchatUcd: details.prixAchatUcd,
+    prixAchatUv: details.prixAchatUv,
+    valeurEcartMagasin,
+    valeurEcartVente,
+    valeurEcart,
+    valeurTheoriqueAchat,
+    valeurPhysiqueAchat,
+  }
+}
+
 export default {
   safeNumber,
   normalizeProductStock,
@@ -373,4 +449,5 @@ export default {
   calcValorisationTotaleVenteProduit,
   getProductValuationDetails,
   calculateStockValuation,
+  computeDoubleLocationInventoryLine,
 }
