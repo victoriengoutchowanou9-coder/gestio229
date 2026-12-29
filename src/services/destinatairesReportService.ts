@@ -140,8 +140,76 @@ function saveScopedLocalCache(companyId: string, siteId: string, sectorKey: stri
   } catch {}
 }
 
+function normalizeSiteId(siteId?: string | null): string {
+  const s = String(siteId || '').trim()
+  return s || 'default'
+}
+
+/**
+ * Résout de manière canonique, déterministe et stricte le contexte (company_id, site_id, sector_id, sector_slug).
+ * Si aucun siteId n'est encore présent en localStorage (ex: accès direct URL), résout depuis company_activities
+ * lorsqu'une seule activité active existe pour ce secteur afin d'éviter toute dérive vers 'default'.
+ */
+export async function resolveScopedRecipientContext(
+  companyId: string,
+  scope?: RecipientScope
+): Promise<{
+  companyId: string
+  siteId: string
+  sectorId: string
+  sectorSlug: string
+  sectorName: string
+  cacheKey: string
+}> {
+  const base = resolveActiveRecipientScope(companyId, scope)
+  if (!companyId || base.siteId !== 'default') {
+    return base
+  }
+
+  try {
+    const { data: acts, error } = await supabase
+      .from('company_activities')
+      .select('id, sector_slug, sector_code, activity_name, status, settings')
+      .eq('company_id', companyId)
+      .limit(50)
+
+    if (!error && Array.isArray(acts)) {
+      const activeMatches = acts.filter((a: any) => {
+        if (String(a.status || 'ACTIVE').toUpperCase() === 'ARCHIVEE') return false
+        const aSlug = canonicalSectorSlug(a.sector_slug || a.sector_code || '')
+        return aSlug === base.sectorSlug
+      })
+
+      if (activeMatches.length === 1) {
+        const resolvedSiteId = String(activeMatches[0].id || '').trim() || 'default'
+        if (resolvedSiteId !== 'default') {
+          if (typeof window !== 'undefined' && window.localStorage) {
+            const currentStoredSector = canonicalSectorSlug(localStorage.getItem('gestio229_active_sector') || '')
+            if (!currentStoredSector || currentStoredSector === base.sectorSlug) {
+              localStorage.setItem('gestio229_active_activity_id', resolvedSiteId)
+              localStorage.setItem('gestio229_active_activity_sector', base.sectorSlug)
+              if (activeMatches[0].activity_name) {
+                localStorage.setItem('gestio229_active_activity_name', activeMatches[0].activity_name)
+              }
+            }
+          }
+          return {
+            ...base,
+            siteId: resolvedSiteId,
+            sectorName: base.sectorName || activeMatches[0].activity_name || base.sectorSlug.toUpperCase(),
+            cacheKey: `destinataires_${companyId}_${resolvedSiteId}_${base.sectorSlug}`,
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  return base
+}
+
 /**
  * Vérification stricte d'appartenance (company_id + site_id + sector_id/sector_slug)
+ * Isolation absolue : aucune fuite entre entreprises, entre sites (y compris 'default'), ni entre secteurs.
  */
 export function matchesRecipientScope(
   item: any,
@@ -151,7 +219,7 @@ export function matchesRecipientScope(
   sectorId?: string
 ): boolean {
   if (!item || !companyId) return false
-  if (item.company_id && item.company_id !== companyId) return false
+  if (item.company_id !== companyId) return false
 
   const itemSlug = canonicalSectorSlug(item.sector_slug || item.sector_id || '')
   const targetSlug = canonicalSectorSlug(sectorSlug)
@@ -164,10 +232,10 @@ export function matchesRecipientScope(
   )
   if (!matchesSector) return false
 
-  // Si un site_id explicite non par défaut est enregistré des deux côtés, vérifier la correspondance exacte
-  const itemSite = String(item.site_id || '').trim()
-  const cleanSite = String(siteId || '').trim()
-  if (itemSite && cleanSite && cleanSite !== 'default' && itemSite !== 'default' && itemSite !== cleanSite) {
+  // Correspondance stricte du site : un destinataire d'un site A (ou 'default') n'est jamais mélangé avec un site B
+  const itemSite = normalizeSiteId(item.site_id)
+  const cleanSite = normalizeSiteId(siteId)
+  if (itemSite !== cleanSite) {
     return false
   }
 
@@ -185,6 +253,7 @@ export function invalidateDestinatairesCache(companyId: string, scope?: Recipien
 
 /**
  * Récupère la liste des destinataires STRICTEMENT isolée par (company_id, site_id, sector_id)
+ * Source de vérité : Supabase uniquement (jamais de faux destinataire fantôme issu du cache local en cas d'erreur).
  */
 export async function getDestinatairesRapport(
   companyId: string,
@@ -192,7 +261,7 @@ export async function getDestinatairesRapport(
   forceRefresh: boolean = false
 ): Promise<DestinataireRapport[]> {
   if (!companyId) return []
-  const ctx = resolveActiveRecipientScope(companyId, scope)
+  const ctx = await resolveScopedRecipientContext(companyId, scope)
 
   if (!forceRefresh) {
     const mem = recipientsMemoryCache.get(ctx.cacheKey)
@@ -207,37 +276,42 @@ export async function getDestinatairesRapport(
       .select('id, company_id, site_id, sector_id, sector_slug, email, nom, actif, is_active, created_at, updated_at')
       .eq('company_id', companyId)
       .order('created_at', { ascending: false })
-      .limit(100)
+      .limit(500)
 
     if (!error && Array.isArray(data)) {
       const isolated = data
         .filter((d) => matchesRecipientScope(d, companyId, ctx.siteId, ctx.sectorSlug, ctx.sectorId))
         .map((d: any) => ({
           ...d,
-          actif: d.is_active ?? d.actif ?? true,
-          is_active: d.is_active ?? d.actif ?? true,
+          actif: d.actif !== false && d.is_active !== false,
+          is_active: d.actif !== false && d.is_active !== false,
         })) as DestinataireRapport[]
 
       saveScopedLocalCache(companyId, ctx.siteId, ctx.sectorSlug, isolated)
       return isolated
     }
+    if (error) {
+      console.warn('[DestinatairesReportService] Erreur lecture Supabase parametres_destinataires :', error.message)
+      return []
+    }
   } catch (err) {
-    console.warn('[DestinatairesReportService] Erreur lecture distante :', err)
+    console.warn('[DestinatairesReportService] Exception lecture distante :', err)
+    return []
   }
 
-  return getScopedLocalCache(companyId, ctx.siteId, ctx.sectorSlug)
+  return []
 }
 
 /**
- * Récupère uniquement les destinataires actifs du secteur courant pour l'envoi
+ * Récupère uniquement les destinataires actifs du secteur et du site courants pour l'envoi
  */
 export async function getDestinatairesActifs(
   companyId: string,
   scope?: RecipientScope,
-  forceRefresh: boolean = false
+  forceRefresh: boolean = true
 ): Promise<DestinataireRapport[]> {
   const all = await getDestinatairesRapport(companyId, scope, forceRefresh)
-  return all.filter((d) => d.actif !== false && d.is_active !== false)
+  return all.filter((d) => d.actif === true && d.is_active === true)
 }
 
 /**
@@ -255,7 +329,7 @@ export async function ajouterDestinataireRapport(
     return { success: false, error: 'Entreprise non identifiée.' }
   }
 
-  const ctx = resolveActiveRecipientScope(companyId, scope)
+  const ctx = await resolveScopedRecipientContext(companyId, scope)
   if (!ctx.sectorSlug) {
     return { success: false, error: 'Secteur actif introuvable. Veuillez sélectionner un secteur.' }
   }
@@ -268,9 +342,9 @@ export async function ajouterDestinataireRapport(
   const cleanNom = nom.trim() || cleanEmail.split('@')[0]
 
   // Vérification doublon uniquement dans CE secteur/site/entreprise
-  const current = await getDestinatairesRapport(companyId, scope)
+  const current = await getDestinatairesRapport(companyId, { ...scope, siteId: ctx.siteId }, true)
   if (current.some((d) => d.email.trim().toLowerCase() === cleanEmail)) {
-    return { success: false, error: 'Cet email est déjà enregistré dans ce secteur.' }
+    return { success: false, error: 'Cet email est déjà enregistré pour ce secteur et ce site.' }
   }
 
   try {
@@ -293,15 +367,15 @@ export async function ajouterDestinataireRapport(
 
     if (error || !data) {
       const msg = error?.code === '23505'
-        ? 'Cet email est déjà enregistré dans ce secteur.'
+        ? 'Cet email est déjà enregistré pour ce secteur et ce site.'
         : (error?.message || 'Échec de l\'enregistrement dans la base de données Supabase.')
       return { success: false, error: msg }
     }
 
     const confirmed: DestinataireRapport = {
       ...(data as any),
-      actif: (data as any).is_active ?? (data as any).actif ?? actif,
-      is_active: (data as any).is_active ?? (data as any).actif ?? actif,
+      actif: (data as any).actif !== false && (data as any).is_active !== false,
+      is_active: (data as any).actif !== false && (data as any).is_active !== false,
     }
 
     // Mise à jour incrémentale immédiate du cache (pas de rechargement complet)
@@ -318,7 +392,7 @@ export async function ajouterDestinataireRapport(
 }
 
 /**
- * Active / désactive ou met à jour un destinataire dans le périmètre strict (company_id, sector_slug)
+ * Active / désactive ou met à jour un destinataire dans le périmètre strict (company_id, site_id, sector_slug)
  */
 export async function modifierDestinataireRapport(
   companyId: string,
@@ -327,7 +401,7 @@ export async function modifierDestinataireRapport(
   scope?: RecipientScope
 ): Promise<boolean> {
   if (!companyId || !id) return false
-  const ctx = resolveActiveRecipientScope(companyId, scope)
+  const ctx = await resolveScopedRecipientContext(companyId, scope)
 
   const dbUpdates: Record<string, any> = {
     ...updates,
@@ -341,12 +415,24 @@ export async function modifierDestinataireRapport(
   }
 
   try {
+    // Vérifier d'abord que la ligne appartient bien au périmètre (company_id, site_id, sector_slug)
+    const { data: existing, error: readErr } = await supabase
+      .from('parametres_destinataires')
+      .select('id, company_id, site_id, sector_id, sector_slug')
+      .eq('id', id)
+      .eq('company_id', companyId)
+      .maybeSingle()
+
+    if (readErr || !existing || !matchesRecipientScope(existing, companyId, ctx.siteId, ctx.sectorSlug, ctx.sectorId)) {
+      console.warn('[DestinatairesReportService] Modification refusée : destinataire hors périmètre.')
+      return false
+    }
+
     const { error } = await supabase
       .from('parametres_destinataires')
       .update(dbUpdates)
       .eq('id', id)
       .eq('company_id', companyId)
-      .or(`sector_slug.eq.${ctx.sectorSlug},sector_id.eq.${ctx.sectorSlug},sector_id.eq.${ctx.sectorId}`)
 
     if (error) {
       console.warn('[DestinatairesReportService] Erreur update BDD :', error)
@@ -365,7 +451,7 @@ export async function modifierDestinataireRapport(
 }
 
 /**
- * Supprime un destinataire dans le périmètre strict (company_id, sector_slug)
+ * Supprime un destinataire dans le périmètre strict (company_id, site_id, sector_slug)
  */
 export async function supprimerDestinataireRapport(
   companyId: string,
@@ -373,15 +459,26 @@ export async function supprimerDestinataireRapport(
   scope?: RecipientScope
 ): Promise<boolean> {
   if (!companyId || !id) return false
-  const ctx = resolveActiveRecipientScope(companyId, scope)
+  const ctx = await resolveScopedRecipientContext(companyId, scope)
 
   try {
+    const { data: existing, error: readErr } = await supabase
+      .from('parametres_destinataires')
+      .select('id, company_id, site_id, sector_id, sector_slug')
+      .eq('id', id)
+      .eq('company_id', companyId)
+      .maybeSingle()
+
+    if (readErr || !existing || !matchesRecipientScope(existing, companyId, ctx.siteId, ctx.sectorSlug, ctx.sectorId)) {
+      console.warn('[DestinatairesReportService] Suppression refusée : destinataire hors périmètre.')
+      return false
+    }
+
     const { error } = await supabase
       .from('parametres_destinataires')
       .delete()
       .eq('id', id)
       .eq('company_id', companyId)
-      .or(`sector_slug.eq.${ctx.sectorSlug},sector_id.eq.${ctx.sectorSlug},sector_id.eq.${ctx.sectorId}`)
 
     if (error) {
       console.warn('[DestinatairesReportService] Erreur suppression BDD :', error)
@@ -517,24 +614,24 @@ export async function getEmailDeliveryHistory(
   scope?: RecipientScope
 ): Promise<EmailDeliveryItem[]> {
   if (!companyId) return []
-  const ctx = resolveActiveRecipientScope(companyId, scope)
+  const ctx = await resolveScopedRecipientContext(companyId, scope)
   const items: EmailDeliveryItem[] = []
 
-  // 1. Lecture stricte depuis email_delivery_logs filtrée par entreprise + secteur
+  // 1. Lecture stricte depuis email_delivery_logs filtrée par entreprise + site + secteur
   try {
     const { data: logs, error: logErr } = await supabase
       .from('email_delivery_logs')
       .select('id, company_id, site_id, sector_id, sector_slug, recipient_email, email_type, status, provider, created_at, error_message, subject, metadata')
       .eq('company_id', companyId)
       .order('created_at', { ascending: false })
-      .limit(50)
+      .limit(100)
 
     if (!logErr && Array.isArray(logs)) {
       const scopedLogs = logs.filter((l: any) => {
         const lSlug = canonicalSectorSlug(l.sector_slug || l.sector_id || l.metadata?.sectorSlug || l.metadata?.secteurId || '')
-        const lSite = String(l.site_id || l.metadata?.siteId || '').trim()
+        const lSite = normalizeSiteId(l.site_id || l.metadata?.siteId)
         if (!lSlug || lSlug !== ctx.sectorSlug) return false
-        if (lSite && ctx.siteId !== 'default' && lSite !== 'default' && lSite !== ctx.siteId) return false
+        if (lSite !== ctx.siteId) return false
         return true
       })
       if (scopedLogs.length > 0) {
@@ -547,15 +644,15 @@ export async function getEmailDeliveryHistory(
     }
   } catch (_) {}
 
-  // 2. Fallback de traçabilité isolé depuis audit_logs (par company_id et secteur)
+  // 2. Fallback de traçabilité isolé depuis audit_logs (par company_id, site et secteur dans details)
   try {
     const { data: audit, error: auditErr } = await supabase
       .from('audit_logs')
-      .select('id, company_id, sector_slug, action, details, created_at')
+      .select('id, company_id, action, details, created_at')
       .eq('company_id', companyId)
       .in('action', ['EMAIL_SENT_SUCCESS', 'EMAIL_SENT_FAILURE', 'EMAIL_DISPATCH_REQUESTED'])
       .order('created_at', { ascending: false })
-      .limit(25)
+      .limit(50)
 
     if (!auditErr && Array.isArray(audit) && audit.length > 0) {
       audit.forEach((a: any) => {
@@ -564,13 +661,16 @@ export async function getEmailDeliveryHistory(
           det = typeof a.details === 'string' ? JSON.parse(a.details) : a.details || {}
         } catch (_) {}
 
-        const aSlug = canonicalSectorSlug(a.sector_slug || det.sectorSlug || det.secteurId || '')
+        const aSlug = canonicalSectorSlug(det.sector_slug || det.sectorSlug || det.secteurId || '')
+        const aSite = normalizeSiteId(det.siteId || det.site_id)
         if (!aSlug || aSlug !== ctx.sectorSlug) return
+        if (aSite !== ctx.siteId) return
 
         const isSuccess = a.action === 'EMAIL_SENT_SUCCESS'
         items.push({
           id: a.id,
           company_id: companyId,
+          site_id: aSite,
           sector_slug: aSlug,
           recipient_email: Array.isArray(det.recipients) ? det.recipients.join(', ') : (det.recipient || 'Destinataire'),
           email_type: det.type || 'Rapport de caisse',

@@ -1,4 +1,5 @@
 import { getSectorCanonicalModules } from '../modules/moduleRegistry'
+import { canonicalSectorSlug } from '../../lib/sectorClient'
 // =============================================================================
 // GESTIO 229 SaaS — Référentiel des Rôles Métier par Secteur d'Activité
 // =============================================================================
@@ -29,15 +30,7 @@ export interface SectorRoleDefinition {
  */
 export function normalizeSectorSlug(slug?: string | null): string {
   if (!slug) return 'boutique'
-  const clean = String(slug).toLowerCase().trim().replace(/^sec-/, '')
-  if (clean === 'station' || clean === 'stationservice') return 'station-service'
-  if (clean === 'microfinance-tontine' || clean === 'tontine') return 'microfinance'
-  if (clean === 'location' || clean === 'gestion-locative' || clean === 'gestion_locative') return 'immobilier'
-  if (clean === 'agro-business' || clean === 'agro') return 'agrobusiness'
-  if (clean === 'bar-restaurant-maquis' || clean === 'maquis' || clean === 'fast-food') return 'restaurant'
-  if (clean === 'impression') return 'imprimerie'
-  if (clean === 'flotte-geolocalisation' || clean === 'flotte' || clean === 'geolocalisation' || clean === 'gps' || clean === 'geoloc') return 'flotte-geolocalisation'
-  return clean
+  return canonicalSectorSlug(slug) || 'boutique'
 }
 
 /**

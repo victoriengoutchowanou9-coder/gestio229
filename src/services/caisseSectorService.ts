@@ -7,6 +7,7 @@
 // =============================================================================
 
 import { supabase } from '../lib/supabase'
+import { canonicalSectorSlug } from '../lib/sectorClient'
 
 export interface CaisseEntity {
   id: string
@@ -66,20 +67,7 @@ export interface CaisseStatusResult {
  */
 export function cleanSectorSlug(slug?: string | null): string {
   if (!slug) return 'boutique'
-  const clean = String(slug).toLowerCase().trim().replace(/^sec-/, '')
-  if (clean === 'impression' || clean === 'imprimerie') return 'imprimerie'
-  if (clean === 'station' || clean === 'stationservice' || clean === 'station-service') return 'station-service'
-  if (clean === 'microfinance-tontine' || clean === 'tontine' || clean === 'microfinance') return 'microfinance'
-  if (clean === 'location' || clean === 'gestion-locative' || clean === 'gestion_locative' || clean === 'locatif' || clean === 'locative' || clean === 'immobilier') return 'immobilier'
-  if (clean === 'agro-business' || clean === 'agro' || clean === 'agrobusiness') return 'agrobusiness'
-  if (clean === 'bar' || clean === 'bar-restaurant' || clean === 'bar_restaurant' || clean === 'bar-restaurant-maquis' || clean === 'maquis' || clean === 'fast-food' || clean === 'fastfood' || clean === 'restaurant') return 'restaurant'
-  if (clean === 'brasserie' || clean === 'brasserie-depot-boissons' || clean === 'depot-boissons' || clean === 'depot_boissons' || clean === 'depot' || clean === 'boissons') return 'brasserie'
-  if (clean === 'supermarche' || clean === 'superette' || clean === 'supermarche-alimentation' || clean === 'supermarché' || clean === 'supérette') return 'supermarche'
-  if (clean === 'pharmacie' || clean === 'depot-medical' || clean === 'pharmacie-depot') return 'pharmacie'
-  if (clean === 'cosmetique' || clean === 'cosmetiques') return 'cosmetiques'
-  if (clean === 'poissonnerie' || clean === 'poissons' || clean === 'chambre-froide') return 'poissonnerie'
-  if (clean === 'boutique' || clean === 'commerce-general' || clean === 'general') return 'boutique'
-  return clean
+  return canonicalSectorSlug(slug) || 'boutique'
 }
 
 /**
@@ -1802,8 +1790,11 @@ export async function getSectorCaisseClosures(
       baseClosures = closedSessions.map((cs: any) => ({
         id: cs.id,
         closed_at: cs.date_fermeture || cs.updated_at || cs.date_ouverture,
+        opened_at: cs.date_ouverture,
         closed_by: cs.cloture_par || 'Caissier',
         caisse_name: cs.caisse?.nom || `Caisse ${clean.toUpperCase()}`,
+        fond_initial: Number(cs.fond_ouverture_especes) || 0,
+        fond_initial_momo: Number(cs.fond_actuel_momo) || 0,
         fond_especes_theorique: Number(cs.especes_theorique) || 0,
         fond_especes_physique: Number(cs.especes_comptees) || Number(cs.fond_actuel_especes) || 0,
         ecart_especes: Number(cs.ecart) || 0,
@@ -1845,11 +1836,11 @@ export async function getSectorCaisseClosures(
     try {
       const { data: logs } = await supabase
         .from('email_delivery_logs')
-        .select('id, recipient_email, status, error_message, created_at, sector_slug, caisse_id, metadata')
+        .select('id, recipient_email, status, provider, error_message, created_at, site_id, sector_slug, caisse_id, metadata')
         .eq('company_id', companyId)
         .eq('email_type', 'cash_report')
         .order('created_at', { ascending: false })
-        .limit(100)
+        .limit(150)
 
       if (Array.isArray(logs) && logs.length > 0) {
         const sectorLogs = logs.filter((l: any) => {
@@ -1867,11 +1858,21 @@ export async function getSectorCaisseClosures(
 
           if (matchedLogs.length === 0) return cl
 
-          const hasSent = matchedLogs.some((l: any) => l.status === 'envoye')
+          // Prendre la tentative la plus récente pour refléter le résultat réel d'un éventuel renvoi
           const latest = matchedLogs[0]
+          const latestBatchKey = latest.created_at ? String(latest.created_at).slice(0, 19) : ''
+          const latestBatchLogs = latestBatchKey
+            ? matchedLogs.filter((l: any) => String(l.created_at || '').slice(0, 19) === latestBatchKey)
+            : [latest]
+
+          const latestHasSent = latestBatchLogs.some((l: any) => l.status === 'envoye')
+          const latestIsNoDest = latestBatchLogs.every(
+            (l: any) => l.provider === 'validation' && String(l.error_message || '').includes('Aucun destinataire actif')
+          )
+          const snapshotMeta = matchedLogs.find((l: any) => l.metadata?.reportSnapshot)?.metadata?.reportSnapshot
           const allRecipients = Array.from(
             new Set(
-              matchedLogs.flatMap((l: any) => {
+              latestBatchLogs.flatMap((l: any) => {
                 const arr = Array.isArray(l.metadata?.recipients)
                   ? l.metadata.recipients
                   : Array.isArray(l.metadata?.all_recipients)
@@ -1885,12 +1886,15 @@ export async function getSectorCaisseClosures(
           return {
             ...cl,
             emailed_to: allRecipients,
-            email_status: hasSent
+            reportSnapshot: snapshotMeta || undefined,
+            email_status: latestHasSent
               ? 'ENVOYE'
+              : latestIsNoDest
+              ? 'AUCUN_DESTINATAIRE'
               : latest.status === 'echec'
               ? 'ECHEC'
               : 'EN_ATTENTE',
-            email_error: hasSent ? undefined : (latest.error_message || latest.metadata?.diagnostic || undefined),
+            email_error: latestHasSent ? undefined : (latest.error_message || latest.metadata?.diagnostic || undefined),
           }
         })
       }

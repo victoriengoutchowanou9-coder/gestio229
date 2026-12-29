@@ -408,18 +408,18 @@ export async function sendTrackedEmail(options: EmailSendOptions): Promise<Email
     try {
       await sb.from('audit_logs').insert({
         company_id: scopedCompanyId,
-        sector_slug: scopedSectorSlug,
         action: 'EMAIL_DISPATCH_REQUESTED',
         entity_name: 'email_service',
-        details: JSON.stringify({
+        details: {
           recipient: primaryRecipient,
           recipients: cleanRecipients,
           recipientsCount: cleanRecipients.length,
           type: options.emailType,
           subject: options.subject,
           sectorSlug: scopedSectorSlug,
+          sector_slug: scopedSectorSlug,
           siteId: scopedSiteId,
-        }),
+        },
       })
     } catch (_) {}
   }
@@ -661,18 +661,18 @@ async function recordEmailSuccess(
     // Journalisation d'audit complémentaire isolée par entreprise et secteur
     await sb.from('audit_logs').insert({
       company_id: companyId,
-      sector_slug: sectorSlug,
       action: 'EMAIL_SENT_SUCCESS',
       entity_name: 'email_delivery',
-      details: JSON.stringify({
+      details: {
         recipients,
         provider,
         messageId,
         subject: options.subject,
         type: options.emailType,
         sectorSlug,
+        sector_slug: sectorSlug,
         siteId: options.metadata?.siteId || null,
-      }),
+      },
     })
   } catch (_) {}
 }
@@ -713,10 +713,9 @@ async function recordEmailFailure(
 
     await sb.from('audit_logs').insert({
       company_id: companyId,
-      sector_slug: sectorSlug,
       action: 'EMAIL_SENT_FAILURE',
       entity_name: 'email_delivery',
-      details: JSON.stringify({
+      details: {
         recipients,
         provider,
         error: exactReason || rawError,
@@ -724,8 +723,9 @@ async function recordEmailFailure(
         subject: options.subject,
         type: options.emailType,
         sectorSlug,
+        sector_slug: sectorSlug,
         siteId: options.metadata?.siteId || null,
-      }),
+      },
     })
   } catch (_) {}
 }

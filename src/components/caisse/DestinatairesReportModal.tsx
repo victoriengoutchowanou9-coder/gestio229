@@ -33,6 +33,7 @@ import {
   ActiveProviderStatus,
   RecipientScope,
   resolveActiveRecipientScope,
+  resolveScopedRecipientContext,
   getDestinatairesRapport,
   ajouterDestinataireRapport,
   modifierDestinataireRapport,
@@ -74,9 +75,20 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
     [companyId, siteId, sectorId, sectorSlug, sectorName]
   )
 
-  const resolvedCtx = useMemo(
+  const baseResolvedCtx = useMemo(
     () => (companyId ? resolveActiveRecipientScope(companyId, scope) : null),
     [companyId, scope]
+  )
+  const [resolvedCtx, setResolvedCtx] = useState(baseResolvedCtx)
+
+  const effectiveScope: RecipientScope = useMemo(
+    () => ({
+      ...scope,
+      siteId: resolvedCtx?.siteId || scope.siteId,
+      sectorId: resolvedCtx?.sectorId || scope.sectorId,
+      sectorSlug: resolvedCtx?.sectorSlug || scope.sectorSlug,
+    }),
+    [scope, resolvedCtx]
   )
 
   const [destinataires, setDestinataires] = useState<DestinataireRapport[]>([])
@@ -109,8 +121,10 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
     if (!companyId) return
     setLoading(true)
     try {
+      const ctx = await resolveScopedRecipientContext(companyId, scope)
+      setResolvedCtx(ctx)
       const [list, pStatus] = await Promise.all([
-        getDestinatairesRapport(companyId, scope, forceRefresh),
+        getDestinatairesRapport(companyId, { ...scope, siteId: ctx.siteId }, forceRefresh),
         providerStatus ? Promise.resolve(providerStatus) : getActiveEmailProvider()
       ])
       setDestinataires(list)
@@ -124,7 +138,7 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
     if (!companyId) return
     setLoadingLogs(true)
     try {
-      const logs = await getEmailDeliveryHistory(companyId, scope)
+      const logs = await getEmailDeliveryHistory(companyId, effectiveScope)
       setDeliveryLogs(logs)
     } finally {
       setLoadingLogs(false)
@@ -133,6 +147,7 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
 
   useEffect(() => {
     if (isOpen && companyId) {
+      setResolvedCtx(baseResolvedCtx)
       setDestinataires([])
       setDeliveryLogs([])
       setErrorMessage(null)
@@ -141,7 +156,7 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
       setShowLogs(false)
       loadData(true)
     }
-  }, [isOpen, companyId, resolvedCtx?.sectorSlug, resolvedCtx?.siteId])
+  }, [isOpen, companyId, baseResolvedCtx?.sectorSlug, baseResolvedCtx?.siteId])
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -156,7 +171,7 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
     setSubmitting(true)
     try {
       // Enregistrement direct Supabase (jamais bloqué par un appel SMTP ni rechargement complet)
-      const res = await ajouterDestinataireRapport(companyId, emailInput, nomInput, true, scope)
+      const res = await ajouterDestinataireRapport(companyId, emailInput, nomInput, true, effectiveScope)
       if (res.success && res.destinataire) {
         setDestinataires((prev) => [
           res.destinataire!,
@@ -176,7 +191,7 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
   const handleToggleActif = async (dest: DestinataireRapport) => {
     const nextState = !dest.actif
     // Mise à jour ciblée optimiste uniquement après confirmation Supabase
-    const ok = await modifierDestinataireRapport(companyId, dest.id, { actif: nextState }, scope)
+    const ok = await modifierDestinataireRapport(companyId, dest.id, { actif: nextState }, effectiveScope)
     if (ok) {
       setDestinataires((prev) =>
         prev.map((d) => (d.id === dest.id ? { ...d, actif: nextState, is_active: nextState } : d))
@@ -189,7 +204,7 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
   const handleDelete = async (id: string) => {
     const ok = await showConfirm('Voulez-vous vraiment retirer cette adresse de la liste des destinataires ?', 'Retirer destinataire')
     if (ok) {
-      const deleted = await supprimerDestinataireRapport(companyId, id, scope)
+      const deleted = await supprimerDestinataireRapport(companyId, id, effectiveScope)
       if (deleted) {
         setDestinataires((prev) => prev.filter((d) => d.id !== id))
       } else {
@@ -214,7 +229,7 @@ export const DestinatairesReportModal: React.FC<DestinatairesReportModalProps> =
     setTestResult(null)
 
     try {
-      const res = await testEmailConnection(target, scope)
+      const res = await testEmailConnection(target, effectiveScope)
       setTestResult({
         success: res.success,
         message: res.message,

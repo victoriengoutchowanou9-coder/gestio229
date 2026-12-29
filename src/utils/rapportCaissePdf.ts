@@ -535,6 +535,42 @@ export async function blobToBase64(blob: Blob): Promise<string> {
 }
 
 /**
+ * Sauvegarde un snapshot léger du rapport d'une clôture (isolé par entreprise, secteur et ID de clôture)
+ * afin que la fonction « Renvoyer » reprenne exactement le PDF de cette clôture sans jamais la modifier.
+ */
+export function saveClosureReportSnapshot(
+  companyId: string,
+  sectorSlug: string,
+  closureId: string,
+  snapshot: { donneesPDF: any; metadata: Record<string, any> }
+): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage || !companyId || !closureId) return
+    const key = `gestio229_closure_snapshot_${companyId}_${sectorSlug}_${closureId}`
+    localStorage.setItem(key, JSON.stringify(snapshot))
+  } catch (_) {}
+}
+
+/**
+ * Récupère le snapshot sauvegardé d'une clôture spécifique
+ */
+export function loadClosureReportSnapshot(
+  companyId: string,
+  sectorSlug: string,
+  closureId: string
+): { donneesPDF: any; metadata: Record<string, any> } | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage || !companyId || !closureId) return null
+    const key = `gestio229_closure_snapshot_${companyId}_${sectorSlug}_${closureId}`
+    const raw = localStorage.getItem(key)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object' && parsed.donneesPDF) return parsed
+  } catch (_) {}
+  return null
+}
+
+/**
  * Envoie le rapport de caisse PDF par Email
  * Appelle POST /api/send-rapport-pdf avec le PDF généré et les métadonnées
  */

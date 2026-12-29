@@ -31,8 +31,9 @@ function canonicalSectorSlug(slug?: string | null): string {
   if (clean === 'location' || clean === 'gestion-locative' || clean === 'gestion_locative' || clean === 'locatif' || clean === 'locative' || clean === 'immobilier') return 'immobilier'
   if (clean === 'agro-business' || clean === 'agro' || clean === 'agrobusiness') return 'agrobusiness'
   if (clean === 'bar-restaurant-maquis' || clean === 'bar-restaurant' || clean === 'bar_restaurant' || clean === 'bar' || clean === 'maquis' || clean === 'fast-food' || clean === 'fastfood' || clean === 'restaurant') return 'restaurant'
-  if (clean === 'brasserie' || clean === 'depot-boissons' || clean === 'depot_boissons' || clean === 'depot' || clean === 'boissons') return 'brasserie'
+  if (clean === 'brasserie' || clean === 'brasserie-depot-boissons' || clean === 'depot-boissons' || clean === 'depot_boissons' || clean === 'depot-sobebra' || clean === 'depot_sobebra' || clean === 'sobebra' || clean === 'depot' || clean === 'boissons') return 'brasserie'
   if (clean === 'poissonnerie' || clean === 'poissons' || clean === 'chambre-froide') return 'poissonnerie'
+  if (clean === 'pharmacie' || clean === 'depot-medical' || clean === 'pharmacie-depot') return 'pharmacie'
   if (clean === 'cosmetique' || clean === 'cosmetiques') return 'cosmetiques'
   if (clean === 'supermarche' || clean === 'superette' || clean === 'supermarche-alimentation' || clean === 'supermarché' || clean === 'supérette') return 'supermarche'
   if (clean === 'boutique' || clean === 'commerce-general' || clean === 'general') return 'boutique'
@@ -228,7 +229,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const cleanSectorSlug = canonicalSectorSlug(rawSectorSlug || secteurId || metadata?.sectorSlug || '')
     const cleanSectorId = String(secteurId || cleanSectorSlug || '').trim()
-    const cleanSiteId = String(rawSiteId || metadata?.siteId || '').trim()
+    const cleanSiteId = String(rawSiteId || metadata?.siteId || '').trim() || 'default'
     const explicitClotureId = String(body.clotureId || metadata?.clotureId || '').trim()
     const isForceResend = Boolean(body.forceResend || metadata?.forceResend)
 
@@ -294,16 +295,21 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const targetEmails: string[] = []
     const seenEmails = new Set<string>()
 
+    let dbReadError: string | null = null
     try {
       const { data: dbDest, error: dbErr } = await supabase
         .from('parametres_destinataires')
         .select('id, email, nom, actif, is_active, company_id, site_id, sector_id, sector_slug')
         .eq('company_id', companyId)
-        .limit(100)
+        .order('created_at', { ascending: false })
+        .limit(500)
 
-      if (!dbErr && Array.isArray(dbDest)) {
+      if (dbErr) {
+        dbReadError = dbErr.message || 'Erreur lecture parametres_destinataires'
+        console.error('[send-rapport-pdf] Erreur lecture parametres_destinataires :', dbErr)
+      } else if (Array.isArray(dbDest)) {
         dbDest.forEach((d: any) => {
-          const isAct = (d.is_active ?? d.actif) !== false
+          const isAct = d.is_active !== false && d.actif !== false
           if (!isAct || d.company_id !== companyId) return
 
           const dSlug = canonicalSectorSlug(d.sector_slug || d.sector_id || '')
@@ -314,8 +320,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           )
           if (!matchesSector) return
 
-          const dSite = String(d.site_id || '').trim()
-          if (dSite && cleanSiteId && dSite !== 'default' && cleanSiteId !== 'default' && dSite !== cleanSiteId) {
+          // Isolation stricte par site : un destinataire appartient exactement à son site (ou 'default')
+          const dSite = String(d.site_id || '').trim() || 'default'
+          if (dSite !== cleanSiteId) {
             return
           }
 
@@ -323,8 +330,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           if (em && em.includes('@')) authorizedEmails.add(em)
         })
       }
-    } catch (err) {
-      console.warn('[send-rapport-pdf] Notice lecture parametres_destinataires :', err)
+    } catch (err: any) {
+      dbReadError = err?.message || 'Exception lecture parametres_destinataires'
+      console.error('[send-rapport-pdf] Exception lecture parametres_destinataires :', err)
+    }
+
+    if (dbReadError) {
+      return res.status(200).json({
+        success: false,
+        error: `Impossible de vérifier les destinataires autorisés en base de données (${dbReadError}).`,
+        diagnostic: 'Erreur d\'accès à la table parametres_destinataires. Réessayez ultérieurement sans recréer de clôture.',
+      })
     }
 
     // Filtrer les emails reçus du client : refuser tout destinataire n'appartenant pas à (company_id, site_id, sector_id)
@@ -355,10 +371,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       try {
         await supabase.from('audit_logs').insert({
           company_id: companyId,
-          sector_slug: cleanSectorSlug,
           action: 'REJECTED_CROSS_SECTOR_RECIPIENT',
           entity_name: 'parametres_destinataires',
-          details: JSON.stringify({ companyId, siteId: cleanSiteId || null, sectorSlug: cleanSectorSlug, rejectedEmails }),
+          details: { companyId, siteId: cleanSiteId, sectorSlug: cleanSectorSlug, rejectedEmails },
         })
       } catch (_) {}
     }
@@ -366,11 +381,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (targetEmails.length === 0) {
       const noDestError = rejectedEmails.length > 0
         ? 'Envoi bloqué : aucun destinataire autorisé pour ce secteur et ce site.'
-        : `Aucun destinataire actif configuré pour le secteur ${cleanSectorSlug.toUpperCase()}.`
+        : `Aucun destinataire actif configuré pour le secteur ${cleanSectorSlug.toUpperCase()} sur ce site.`
       try {
         await supabase.from('email_delivery_logs').insert({
           company_id: companyId,
-          site_id: cleanSiteId || null,
+          site_id: cleanSiteId,
           sector_id: cleanSectorId,
           sector_slug: cleanSectorSlug,
           caisse_id: caisseId || null,
@@ -380,14 +395,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           provider: 'validation',
           subject: `Fermeture de Caisse - ${cleanSectorSlug.toUpperCase()}`,
           error_message: noDestError,
-          metadata: { companyId, siteId: cleanSiteId || null, sectorSlug: cleanSectorSlug, clotureId: explicitClotureId || null, rejectedEmails },
+          metadata: { companyId, siteId: cleanSiteId, sectorSlug: cleanSectorSlug, clotureId: explicitClotureId || null, rejectedEmails },
         })
       } catch (_) {}
 
       return res.status(200).json({
         success: false,
         error: noDestError,
-        diagnostic: 'Veuillez enregistrer au moins une adresse email active dans "Destinataires du Rapport de Caisse" pour ce secteur précis.',
+        diagnostic: 'Veuillez enregistrer ou activer au moins une adresse email dans "Destinataires du Rapport de Caisse" pour ce secteur et ce site.',
         rejectedEmails,
       })
     }

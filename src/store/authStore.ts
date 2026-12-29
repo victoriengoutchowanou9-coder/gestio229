@@ -608,6 +608,7 @@ export const useAuthStore = create<AuthState>()(
               if (act) {
                 assignedSector = normalizeSectorSlug(act.sector_slug || act.sector_code || '')
                 localStorage.setItem('gestio229_active_activity_id', act.id)
+                localStorage.setItem('gestio229_active_activity_sector', assignedSector)
                 localStorage.setItem('gestio229_active_activity_name', act.activity_name)
               }
             } catch (e) {}
@@ -639,7 +640,10 @@ export const useAuthStore = create<AuthState>()(
 
           // 3. Verrouiller le sous-logiciel dans le client
           localStorage.setItem('gestio229_active_sector', assignedSector)
-          if (perm.activity_id) localStorage.setItem('gestio229_active_activity_id', perm.activity_id)
+          if (perm.activity_id) {
+            localStorage.setItem('gestio229_active_activity_id', perm.activity_id)
+            localStorage.setItem('gestio229_active_activity_sector', assignedSector)
+          }
           if (perm.activity_name) localStorage.setItem('gestio229_active_activity_name', perm.activity_name)
 
           // 4. Redirection intelligente vers le module métier dédié à ce rôle dans ce secteur

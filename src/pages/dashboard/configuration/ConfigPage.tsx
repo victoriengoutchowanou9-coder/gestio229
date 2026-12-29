@@ -36,7 +36,7 @@ import {
   calculateFuelExonerationTax,
   StationExonerationConfig
 } from '../../../services/stationFuelService'
-import { ajouterDestinataireRapport } from '../../../services/destinatairesReportService'
+import { ajouterDestinataireRapport, resolveScopedRecipientContext } from '../../../services/destinatairesReportService'
 
 // ─── MAPPING DES MODULES & PERMISSIONS DYNAMIQUES PAR SECTEUR ────────────────
 const MODULES_PAR_SECTEUR: Record<string, Array<{ id: string; label: string }>> = {
@@ -944,13 +944,18 @@ export const ConfigPage: React.FC = () => {
         { email: form.closure_email_3, nom: 'Comptabilité' },
       ].filter((x) => x.email && x.email.includes('@'))
 
-      const activeSiteId = getScopedSiteId(currentSectorSlug || 'boutique')
-      const recipientScope = {
+      const baseScope = {
         companyId: company.id,
-        siteId: activeSiteId,
+        siteId: getScopedSiteId(currentSectorSlug || 'boutique'),
         sectorId: currentSectorSlug || 'boutique',
         sectorSlug: currentSectorSlug || 'boutique',
         sectorName: sectorMeta?.name,
+      }
+      const scopedCtx = await resolveScopedRecipientContext(company.id, baseScope)
+      const recipientScope = {
+        ...baseScope,
+        siteId: scopedCtx.siteId,
+        sectorSlug: scopedCtx.sectorSlug,
       }
 
       await Promise.allSettled(

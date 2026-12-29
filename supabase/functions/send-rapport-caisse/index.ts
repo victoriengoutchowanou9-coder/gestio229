@@ -6,6 +6,25 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
 }
 
+function canonicalSectorSlug(slug?: string | null): string {
+  if (!slug) return ''
+  const clean = String(slug).toLowerCase().trim().replace(/^sec-/, '')
+  if (clean === 'impression' || clean === 'imprimerie') return 'imprimerie'
+  if (clean === 'station' || clean === 'stationservice' || clean === 'station-service') return 'station-service'
+  if (clean === 'microfinance-tontine' || clean === 'tontine' || clean === 'microfinance') return 'microfinance'
+  if (clean === 'location' || clean === 'gestion-locative' || clean === 'gestion_locative' || clean === 'locatif' || clean === 'locative' || clean === 'immobilier') return 'immobilier'
+  if (clean === 'agro-business' || clean === 'agro' || clean === 'agrobusiness') return 'agrobusiness'
+  if (clean === 'bar-restaurant-maquis' || clean === 'bar-restaurant' || clean === 'bar_restaurant' || clean === 'bar' || clean === 'maquis' || clean === 'fast-food' || clean === 'fastfood' || clean === 'restaurant') return 'restaurant'
+  if (clean === 'brasserie' || clean === 'brasserie-depot-boissons' || clean === 'depot-boissons' || clean === 'depot_boissons' || clean === 'depot-sobebra' || clean === 'depot_sobebra' || clean === 'sobebra' || clean === 'depot' || clean === 'boissons') return 'brasserie'
+  if (clean === 'poissonnerie' || clean === 'poissons' || clean === 'chambre-froide') return 'poissonnerie'
+  if (clean === 'pharmacie' || clean === 'depot-medical' || clean === 'pharmacie-depot') return 'pharmacie'
+  if (clean === 'cosmetique' || clean === 'cosmetiques') return 'cosmetiques'
+  if (clean === 'supermarche' || clean === 'superette' || clean === 'supermarche-alimentation' || clean === 'supermarché' || clean === 'supérette') return 'supermarche'
+  if (clean === 'boutique' || clean === 'commerce-general' || clean === 'general') return 'boutique'
+  if (clean === 'flotte-geolocalisation' || clean === 'flotte' || clean === 'geolocalisation' || clean === 'gps' || clean === 'geolocalisation-flotte' || clean === 'geoloc') return 'flotte-geolocalisation'
+  return clean
+}
+
 serve(async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders })
@@ -13,7 +32,7 @@ serve(async (req) => {
 
   try {
     const { company_id, site_id, secteur_id, sector_slug, caisse_id, date, pdfBase64, emails, metadata } = await req.json()
-    const cleanSector = String(sector_slug || secteur_id || '').toLowerCase().trim().replace(/^sec-/, '')
+    const cleanSector = canonicalSectorSlug(sector_slug || secteur_id || '')
 
     if (!company_id || !cleanSector) {
       return new Response(
@@ -32,18 +51,27 @@ serve(async (req) => {
     const supabase = createClient(supabaseUrl, supabaseServiceKey)
 
     // Vérification serveur stricte des destinataires autorisés pour (company_id, site_id, sector_slug)
-    const { data: scopedRows } = await supabase
+    const { data: scopedRows, error: scopedErr } = await supabase
       .from('parametres_destinataires')
       .select('email, company_id, site_id, sector_id, sector_slug, actif, is_active')
       .eq('company_id', company_id)
-      .limit(100)
+      .limit(500)
 
+    if (scopedErr) {
+      return new Response(
+        JSON.stringify({ error: `Erreur lecture destinataires: ${scopedErr.message}` }),
+        { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      )
+    }
+
+    const cleanSiteId = String(site_id || 'default').trim() || 'default'
     const authorizedSet = new Set<string>()
     ;(scopedRows || []).forEach((r: any) => {
-      if ((r.is_active ?? r.actif) === false) return
-      const rSec = String(r.sector_slug || r.sector_id || '').toLowerCase().trim().replace(/^sec-/, '')
-      if (rSec !== cleanSector) return
-      if (r.site_id && site_id && r.site_id !== 'default' && site_id !== 'default' && r.site_id !== site_id) return
+      if (r.is_active === false || r.actif === false) return
+      const rSec = canonicalSectorSlug(r.sector_slug || r.sector_id || '')
+      if (!rSec || rSec !== cleanSector) return
+      const rSite = String(r.site_id || 'default').trim() || 'default'
+      if (rSite !== cleanSiteId) return
       if (r.email) authorizedSet.add(String(r.email).trim().toLowerCase())
     })
 

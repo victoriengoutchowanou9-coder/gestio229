@@ -22,7 +22,7 @@ import { ALL_SECTORS_CATALOG } from '../../../core/modules/moduleRegistry'
 import { getOrCreateSecteurBDD, getSoldeFondActuel } from '../../../services/caisseDepensesService'
 import { getScopedSiteId } from '../../../lib/sectorClient'
 import { genererRapportCaissePDF, blobToBase64, envoyerRapportCaisseMail, RapportCaisseData } from '../../../utils/rapportCaissePdf'
-import { getDestinatairesActifs } from '../../../services/destinatairesReportService'
+import { getDestinatairesActifs, resolveScopedRecipientContext } from '../../../services/destinatairesReportService'
 
 const fmt = (n: number) => formatFCFA(n)
 
@@ -308,7 +308,14 @@ export const ClotureCaisse: React.FC = () => {
       const targetSector = (currentSectorSlug && currentSectorSlug !== 'hub') ? currentSectorSlug : 'boutique'
       const repData = construireDonneesRapport()
       const totalSolde = lignes.reduce((s, l) => s + (l.soldeActuel || 0), 0)
-      const activeSiteId = getScopedSiteId(targetSector)
+      const scopedCtx = await resolveScopedRecipientContext(companyId, {
+        companyId,
+        siteId: getScopedSiteId(targetSector),
+        sectorId: targetSector,
+        sectorSlug: targetSector,
+        sectorName: secteurActif?.nom || `Secteur ${targetSector.toUpperCase()}`,
+      })
+      const activeSiteId = scopedCtx.siteId
       const closureRefId = `cloture-jour-${targetSector}-${dateCloture}-${Date.now()}`
 
       let targetEmails: string[] = []
@@ -316,8 +323,8 @@ export const ClotureCaisse: React.FC = () => {
         const actifs = await getDestinatairesActifs(companyId, {
           companyId,
           siteId: activeSiteId,
-          sectorId: targetSector,
-          sectorSlug: targetSector,
+          sectorId: scopedCtx.sectorSlug,
+          sectorSlug: scopedCtx.sectorSlug,
         }, true)
         targetEmails = Array.from(new Set(actifs.map((d) => d.email.trim().toLowerCase()).filter(Boolean)))
       } catch (_) {}
@@ -328,14 +335,14 @@ export const ClotureCaisse: React.FC = () => {
       setLastMailError(null)
 
       if (targetEmails.length === 0) {
-        const noDestMsg = 'Aucun destinataire email actif configuré pour ce secteur.'
+        const noDestMsg = 'Aucun destinataire actif configuré pour ce secteur et ce site.'
         setLastMailError(noDestMsg)
         toast.warning(
           'Journée clôturée !',
           `Clôture validée avec succès. ${noDestMsg}`
         )
       } else {
-        toast.success(
+        toast.info(
           'Journée clôturée !',
           `Clôture validée. Envoi du rapport PDF en arrière-plan vers ${targetEmails.length} destinataire(s)...`
         )
@@ -509,23 +516,40 @@ export const ClotureCaisse: React.FC = () => {
     setIsSendingMail(true)
     try {
       const targetSector = (currentSectorSlug && currentSectorSlug !== 'hub') ? currentSectorSlug : 'boutique'
-      const activeSiteId = getScopedSiteId(targetSector)
+      const scopedCtx = await resolveScopedRecipientContext(companyId, {
+        companyId,
+        siteId: getScopedSiteId(targetSector),
+        sectorId: targetSector,
+        sectorSlug: targetSector,
+        sectorName: secteurActif?.nom || `Secteur ${targetSector.toUpperCase()}`,
+      })
+      const activeSiteId = scopedCtx.siteId
       let destEmails: string[] = []
       try {
         const actifs = await getDestinatairesActifs(companyId, {
           companyId,
           siteId: activeSiteId,
-          sectorId: targetSector,
-          sectorSlug: targetSector,
+          sectorId: scopedCtx.sectorSlug,
+          sectorSlug: scopedCtx.sectorSlug,
         }, true)
         destEmails = Array.from(new Set(actifs.map((d) => d.email.trim().toLowerCase()).filter(Boolean)))
       } catch (_) {}
+
+      if (destEmails.length === 0) {
+        const noDestMsg = 'Aucun destinataire actif configuré pour ce secteur et ce site.'
+        setLastMailError(noDestMsg)
+        toast.warning('Aucun destinataire actif', noDestMsg)
+        return
+      }
 
       let payloadToSend: any
       if (lastClosurePayload && lignes.length === 0) {
         payloadToSend = {
           ...lastClosurePayload,
-          emails: destEmails.length > 0 ? destEmails : lastClosurePayload.emails,
+          siteId: activeSiteId,
+          secteurId: scopedCtx.sectorSlug,
+          sectorSlug: scopedCtx.sectorSlug,
+          emails: destEmails,
           forceResend: true,
         }
       } else {
