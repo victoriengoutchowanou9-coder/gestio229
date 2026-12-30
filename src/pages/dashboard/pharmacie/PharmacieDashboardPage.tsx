@@ -1,7 +1,27 @@
 // =============================================================================
 // GESTIO 229 — COCKPIT & TABLEAU DE BORD PHARMACIE & DÉPÔT MÉDICAL
 // =============================================================================
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useCallback, useMemo } from 'react'
+import { supabase } from '../../../lib/supabase'
+import { filterItemsForSector } from '../../../lib/sectorClient'
+import { extractCotonouDate } from '../../../services/hubFinancialService'
+import {
+  SectorPeriodPreset,
+  computePeriodBounds,
+  calcPercentEvolution,
+  buildDailyRevenueSeries,
+  buildCategoryDistribution,
+  buildReceiptsVsExpensesSeries,
+  getExpenseCotonouDate,
+  getCotonouTodayStr,
+  isCancelledStatus,
+} from '../../../lib/sectorDashboardMetrics'
+import { SectorPeriodFilterBar } from '../../../components/dashboard/sector/SectorPeriodFilterBar'
+import {
+  RevenueEvolutionChart,
+  CategoryDonutChart,
+  ReceiptsExpensesHistogram,
+} from '../../../components/dashboard/sector/SectorChartsSuite'
 import {
   Activity,
   AlertTriangle,
@@ -28,22 +48,134 @@ export default function PharmacieDashboardPage() {
 
   const [metrics, setMetrics] = useState<any>(null)
   const [loading, setLoading] = useState(true)
+  const [periodPreset, setPeriodPreset] = useState<SectorPeriodPreset>('month')
+  const [customStart, setCustomStart] = useState<string>(() => getCotonouTodayStr())
+  const [customEnd, setCustomEnd] = useState<string>(() => getCotonouTodayStr())
+  const bounds = useMemo(
+    () => computePeriodBounds(periodPreset, customStart, customEnd),
+    [periodPreset, customStart, customEnd]
+  )
+  const [ventesPharma, setVentesPharma] = useState<any[]>([])
+  const [produitsPharma, setProduitsPharma] = useState<any[]>([])
+  const [expensesPharma, setExpensesPharma] = useState<any[]>([])
 
-  const chargerDonnees = async () => {
+  const chargerDonnees = useCallback(async () => {
+    if (!companyId) return
     try {
       setLoading(true)
-      const data = await pharmacieService.getDashboardMetrics(companyId)
+      const cleanSector = sectorSlug || 'pharmacie'
+      const [data, vList, pList, expRes] = await Promise.all([
+        pharmacieService.getDashboardMetrics(companyId),
+        pharmacieService.getVentes(companyId).catch(() => []),
+        pharmacieService.getProduits(companyId).catch(() => []),
+        supabase
+          .from('expenses')
+          .select('*')
+          .eq('company_id', companyId)
+          .order('created_at', { ascending: false })
+          .limit(400),
+      ])
       setMetrics(data)
+      setVentesPharma(vList || [])
+      setProduitsPharma(pList || [])
+      setExpensesPharma(
+        filterItemsForSector(expRes.data || [], cleanSector).filter(
+          (e: any) => !isCancelledStatus(e.status || e.statut)
+        )
+      )
     } catch (err) {
       console.error('Erreur chargement metrics pharmacie:', err)
     } finally {
       setLoading(false)
     }
-  }
+  }, [companyId, sectorSlug])
 
   useEffect(() => {
     chargerDonnees()
-  }, [companyId])
+  }, [chargerDonnees])
+
+  const getPharmaDate = (v: any) => extractCotonouDate(v.date_vente, v.created_at)
+  const validVentesPharma = useMemo(
+    () => ventesPharma.filter((v) => !isCancelledStatus(v.statut) && v.statut !== 'ANNULEE'),
+    [ventesPharma]
+  )
+  const ventesPeriod = useMemo(
+    () =>
+      validVentesPharma.filter((v) => {
+        const d = getPharmaDate(v)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [validVentesPharma, bounds.startStr, bounds.endStr]
+  )
+  const ventesPrevPeriod = useMemo(
+    () =>
+      validVentesPharma.filter((v) => {
+        const d = getPharmaDate(v)
+        return d >= bounds.prevStartStr && d <= bounds.prevEndStr
+      }),
+    [validVentesPharma, bounds.prevStartStr, bounds.prevEndStr]
+  )
+  const expensesPeriod = useMemo(
+    () =>
+      expensesPharma.filter((e) => {
+        const d = getExpenseCotonouDate(e)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [expensesPharma, bounds.startStr, bounds.endStr]
+  )
+  const caPeriod = ventesPeriod.reduce((s, v) => s + Number(v.montant_net_ttc || 0), 0)
+  const caPrevPeriod = ventesPrevPeriod.reduce((s, v) => s + Number(v.montant_net_ttc || 0), 0)
+  const caEvolution = useMemo(
+    () => calcPercentEvolution(caPeriod, caPrevPeriod),
+    [caPeriod, caPrevPeriod]
+  )
+  const depensesPeriod = expensesPeriod.reduce((s, e) => s + Number(e.amount || 0), 0)
+
+  const revenueSeries = useMemo(
+    () =>
+      buildDailyRevenueSeries(
+        ventesPeriod,
+        bounds,
+        getPharmaDate,
+        (v) => Number(v.montant_net_ttc || 0),
+        (v) => v.created_at
+      ),
+    [ventesPeriod, bounds]
+  )
+
+  const pharmaSlices = useMemo(() => {
+    const prodById = new Map<string, any>()
+    produitsPharma.forEach((p) => {
+      if (p.id) prodById.set(String(p.id), p)
+    })
+    return buildCategoryDistribution(
+      ventesPeriod,
+      (v) => {
+        if (Array.isArray(v.lignes) && v.lignes.length > 0) {
+          const p = prodById.get(String(v.lignes[0].produit_id))
+          if (p?.forme_galenique || p?.classe_therapeutique) {
+            return p.classe_therapeutique || p.forme_galenique
+          }
+        }
+        return Number(v.part_assurance || 0) > 0 ? 'Tiers-Payant / Assuré' : 'Comptoir Direct'
+      },
+      (v) => Number(v.montant_net_ttc || 0)
+    )
+  }, [ventesPeriod, produitsPharma])
+
+  const receiptsVsExpensesSeries = useMemo(
+    () =>
+      buildReceiptsVsExpensesSeries(
+        ventesPeriod,
+        expensesPeriod,
+        bounds,
+        getPharmaDate,
+        (v) => Number(v.part_patient ?? v.montant_net_ttc ?? 0),
+        getExpenseCotonouDate,
+        (e) => Number(e.amount || 0)
+      ),
+    [ventesPeriod, expensesPeriod, bounds]
+  )
 
   const fmt = (n: number) => (n || 0).toLocaleString('fr-FR')
 
@@ -182,6 +314,47 @@ export default function PharmacieDashboardPage() {
           </div>
         </div>
       </div>
+
+      {/* Filtre de Période */}
+      <SectorPeriodFilterBar
+        preset={periodPreset}
+        onPresetChange={setPeriodPreset}
+        customStart={customStart}
+        customEnd={customEnd}
+        onCustomStartChange={setCustomStart}
+        onCustomEndChange={setCustomEnd}
+        bounds={bounds}
+      />
+
+      {/* Graphiques Permanents Pharmacie */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-7">
+          <RevenueEvolutionChart
+            title="Évolution des Délivrances Officinales"
+            subtitle={`Période : ${bounds.label} • Ventes comptoir & ordonnances`}
+            series={revenueSeries}
+            totalAmount={caPeriod}
+            evolution={caEvolution}
+            comparisonLabel={bounds.comparisonLabel}
+            accentColor="#059669"
+          />
+        </div>
+        <div className="lg:col-span-5">
+          <CategoryDonutChart
+            title="Répartition des Ventes Pharmacie"
+            subtitle="Comptoir direct vs tiers-payant / classes"
+            slices={pharmaSlices}
+          />
+        </div>
+      </div>
+
+      <ReceiptsExpensesHistogram
+        title="Recettes Encaissées vs Dépenses Officine"
+        subtitle={`Suivi sur ${bounds.label}`}
+        buckets={receiptsVsExpensesSeries}
+        totalRecettes={ventesPeriod.reduce((s, v) => s + Number(v.part_patient ?? v.montant_net_ttc ?? 0), 0)}
+        totalDepenses={depensesPeriod}
+      />
 
       {/* Section Alertes Immédiates & Sécurité Sanitaire */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

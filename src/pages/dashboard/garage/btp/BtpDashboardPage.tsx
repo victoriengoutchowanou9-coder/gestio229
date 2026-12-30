@@ -3,7 +3,22 @@
 // Conforme Spécification Section 5.12
 // =============================================================================
 
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useMemo } from 'react'
+import { extractCotonouDate } from '../../../../services/hubFinancialService'
+import {
+  SectorPeriodPreset,
+  computePeriodBounds,
+  calcPercentEvolution,
+  buildDailyRevenueSeries,
+  buildCategoryDistribution,
+  getCotonouTodayStr,
+} from '../../../../lib/sectorDashboardMetrics'
+import { SectorPeriodFilterBar } from '../../../../components/dashboard/sector/SectorPeriodFilterBar'
+import {
+  RevenueEvolutionChart,
+  CategoryDonutChart,
+  HorizontalRankBarChart,
+} from '../../../../components/dashboard/sector/SectorChartsSuite'
 import {
   Truck, HardHat, Building2, Fuel, Wrench, AlertTriangle,
   CheckCircle2, Clock, DollarSign, Plus, ArrowUpRight, Shield,
@@ -23,14 +38,20 @@ export const BtpDashboardPage: React.FC = () => {
   const { toast } = useUIStore()
 
   const [loading, setLoading] = useState(true)
+  const [periodPreset, setPeriodPreset] = useState<SectorPeriodPreset>('month')
+  const [customStart, setCustomStart] = useState<string>(() => getCotonouTodayStr())
+  const [customEnd, setCustomEnd] = useState<string>(() => getCotonouTodayStr())
+  const bounds = useMemo(
+    () => computePeriodBounds(periodPreset, customStart, customEnd),
+    [periodPreset, customStart, customEnd]
+  )
   const [materiels, setMateriels] = useState<BtpMateriel[]>([])
   const [chantiers, setChantiers] = useState<BtpChantier[]>([])
   const [ordresMaintenance, setOrdresMaintenance] = useState<BtpOrdreMaintenance[]>([])
   const [ordresReparation, setOrdresReparation] = useState<any[]>([])
   const [contratsAssurance, setContratsAssurance] = useState<any[]>([])
   const [transfertsTransit, setTransfertsTransit] = useState<any[]>([])
-  const [totalCarburantLitres, setTotalCarburantLitres] = useState(0)
-  const [totalCarburantCout, setTotalCarburantCout] = useState(0)
+  const [carburantPleins, setCarburantPleins] = useState<any[]>([])
   const [alertesMaintenanceCount, setAlertesMaintenanceCount] = useState(0)
 
   const prefix = `/app/${sectorSlug || 'garage'}`
@@ -43,7 +64,7 @@ export const BtpDashboardPage: React.FC = () => {
         supabaseTenant('btp_materiels').select('*').order('code_materiel'),
         supabaseTenant('btp_chantiers').select('*').order('created_at', { ascending: false }),
         supabaseTenant('btp_ordres_maintenance').select('*').order('created_at', { ascending: false }).limit(20),
-        supabaseTenant('btp_carburant_pleins').select('quantite_litres, montant_total, est_surconsommation_anormale').limit(200),
+        supabaseTenant('btp_carburant_pleins').select('*').limit(500),
         supabaseTenant('btp_ordres_reparation').select('*').order('created_at', { ascending: false }).limit(20),
         supabaseTenant('btp_assurances_contrats').select('*').limit(50),
         supabaseTenant('btp_transferts_intersites').select('*').eq('statut', 'EN_TRANSIT')
@@ -65,17 +86,7 @@ export const BtpDashboardPage: React.FC = () => {
       })
       setAlertesMaintenanceCount(alerts.length)
 
-      // Carburant du mois
-      let lTot = 0
-      let cTot = 0
-      if (carbRes.data) {
-        carbRes.data.forEach((p: any) => {
-          lTot += Number(p.quantite_litres) || 0
-          cTot += Number(p.montant_total) || 0
-        })
-      }
-      setTotalCarburantLitres(lTot)
-      setTotalCarburantCout(cTot)
+      setCarburantPleins(carbRes.data || [])
     } catch (err: any) {
       console.warn('[BtpDashboard] Erreur chargement:', err.message)
     } finally {
@@ -86,6 +97,70 @@ export const BtpDashboardPage: React.FC = () => {
   useEffect(() => {
     loadData()
   }, [loadData])
+
+  const getPleinDate = (p: any) => extractCotonouDate(p.date_plein, p.created_at)
+  const pleinsPeriod = useMemo(
+    () =>
+      carburantPleins.filter((p) => {
+        const d = getPleinDate(p)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [carburantPleins, bounds.startStr, bounds.endStr]
+  )
+  const pleinsPrev = useMemo(
+    () =>
+      carburantPleins.filter((p) => {
+        const d = getPleinDate(p)
+        return d >= bounds.prevStartStr && d <= bounds.prevEndStr
+      }),
+    [carburantPleins, bounds.prevStartStr, bounds.prevEndStr]
+  )
+  const totalCarburantLitres = pleinsPeriod.reduce((s, p) => s + (Number(p.quantite_litres) || 0), 0)
+  const totalCarburantCout = pleinsPeriod.reduce((s, p) => s + (Number(p.montant_total) || 0), 0)
+  const prevCarbCout = pleinsPrev.reduce((s, p) => s + (Number(p.montant_total) || 0), 0)
+  const carbEvolution = useMemo(
+    () => calcPercentEvolution(totalCarburantCout, prevCarbCout),
+    [totalCarburantCout, prevCarbCout]
+  )
+
+  const carbSeries = useMemo(
+    () =>
+      buildDailyRevenueSeries(
+        pleinsPeriod,
+        bounds,
+        getPleinDate,
+        (p) => Number(p.montant_total) || 0,
+        (p) => p.created_at
+      ),
+    [pleinsPeriod, bounds]
+  )
+
+  const parcSlices = useMemo(
+    () =>
+      buildCategoryDistribution(
+        materiels,
+        (m) => m.statut || 'DISPONIBLE',
+        () => 1
+      ),
+    [materiels]
+  )
+
+  const carbByEngin = useMemo(() => {
+    const map = new Map<string, number>()
+    pleinsPeriod.forEach((p) => {
+      const k = p.code_materiel || p.engin_nom || p.materiel_nom || 'Engin BTP'
+      map.set(k, (map.get(k) || 0) + (Number(p.montant_total) || 0))
+    })
+    return Array.from(map.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([label, val]) => ({
+        label,
+        value: val,
+        formattedValue: fmt(val),
+        color: '#d97706',
+      }))
+  }, [pleinsPeriod])
 
   // Statistiques de disponibilité du parc BTP
   const totalParc = materiels.length
@@ -150,6 +225,17 @@ export const BtpDashboardPage: React.FC = () => {
         </div>
       </div>
 
+      {/* ── Filtre de Période ── */}
+      <SectorPeriodFilterBar
+        preset={periodPreset}
+        onPresetChange={setPeriodPreset}
+        customStart={customStart}
+        customEnd={customEnd}
+        onCustomStartChange={setCustomStart}
+        onCustomEndChange={setCustomEnd}
+        bounds={bounds}
+      />
+
       {/* ── Cartes d'Indicateurs Stratégiques ── */}
       <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Taux de Disponibilité */}
@@ -200,6 +286,36 @@ export const BtpDashboardPage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* ── Graphiques Permanents BTP ── */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-6">
+          <RevenueEvolutionChart
+            title="Évolution des Coûts Carburant Parc BTP"
+            subtitle={`Période : ${bounds.label}`}
+            series={carbSeries}
+            totalAmount={totalCarburantCout}
+            evolution={carbEvolution}
+            comparisonLabel={bounds.comparisonLabel}
+            accentColor="#d97706"
+          />
+        </div>
+        <div className="lg:col-span-6">
+          <CategoryDonutChart
+            title="État du Parc Matériel par Statut"
+            subtitle="Disponible, chantier, maintenance ou immobilisé"
+            slices={parcSlices}
+          />
+        </div>
+      </div>
+
+      <HorizontalRankBarChart
+        title="Consommation Carburant par Engin"
+        subtitle={`Classement réel sur ${bounds.label}`}
+        items={carbByEngin}
+        emptyLabel="Aucun plein de carburant enregistré sur la période."
+        icon={<Fuel className="w-4 h-4 text-amber-600" />}
+      />
 
       {/* ── Chantiers Actifs & Affectations ── */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

@@ -12,6 +12,23 @@ import {
 import { useAuthStore } from '../../../store/authStore'
 import { useUIStore } from '../../../store/uiStore'
 import { useTenant } from '../../../hooks/useTenant'
+import { extractCotonouDate } from '../../../services/hubFinancialService'
+import {
+  SectorPeriodPreset,
+  computePeriodBounds,
+  calcPercentEvolution,
+  buildDailyRevenueSeries,
+  buildCategoryDistribution,
+  buildReceiptsVsExpensesSeries,
+  getCotonouTodayStr,
+} from '../../../lib/sectorDashboardMetrics'
+import { SectorPeriodFilterBar } from '../../../components/dashboard/sector/SectorPeriodFilterBar'
+import {
+  RevenueEvolutionChart,
+  CategoryDonutChart,
+  ReceiptsExpensesHistogram,
+  EvolutionPill,
+} from '../../../components/dashboard/sector/SectorChartsSuite'
 import { showModal } from '../../../components/modals/CustomModalGestio'
 import { seedAgroDemoDataset } from '../../../services/agrobusiness/agroSeedDemoService'
 import {
@@ -92,6 +109,13 @@ export default function AgroDashboardPage() {
   const [loading, setLoading] = useState(true)
   const [exploitationId, setExploitationId] = useState('')
   const [alertSeverityFilter, setAlertSeverityFilter] = useState<'TOUTES' | AgroAlertSeverity>('TOUTES')
+  const [periodPreset, setPeriodPreset] = useState<SectorPeriodPreset>('month')
+  const [customStart, setCustomStart] = useState<string>(() => getCotonouTodayStr())
+  const [customEnd, setCustomEnd] = useState<string>(() => getCotonouTodayStr())
+  const bounds = useMemo(
+    () => computePeriodBounds(periodPreset, customStart, customEnd),
+    [periodPreset, customStart, customEnd]
+  )
 
   const [exploitations, setExploitations] = useState<AgroExploitation[]>([])
   const [ateliers, setAteliers] = useState<AgroAtelier[]>([])
@@ -281,6 +305,98 @@ export default function AgroDashboardPage() {
   const filteredAlerts = alerts.filter((a) => alertSeverityFilter === 'TOUTES' || a.severity === alertSeverityFilter)
   const critiquesCount = alerts.filter((a) => a.severity === 'CRITIQUE').length
 
+  const scopedImputations = useMemo(() => {
+    return imputations.filter((imp: any) => !exploitationId || imp.exploitation_id === exploitationId)
+  }, [imputations, exploitationId])
+
+  const isRecetteImp = (imp: any) => {
+    const t = String(imp.sens || imp.type_operation || imp.type || '').toUpperCase()
+    return t.includes('RECETTE') || t.includes('VENTE') || t.includes('ENTREE') || t.includes('PRODUIT')
+  }
+
+  const getImpDate = (imp: any) =>
+    extractCotonouDate(imp.date_operation || imp.date_imputation, imp.created_at)
+
+  const agroRecettesPeriod = useMemo(
+    () =>
+      scopedImputations.filter((imp) => {
+        if (!isRecetteImp(imp)) return false
+        const d = getImpDate(imp)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [scopedImputations, bounds.startStr, bounds.endStr]
+  )
+
+  const agroRecettesPrev = useMemo(
+    () =>
+      scopedImputations.filter((imp) => {
+        if (!isRecetteImp(imp)) return false
+        const d = getImpDate(imp)
+        return d >= bounds.prevStartStr && d <= bounds.prevEndStr
+      }),
+    [scopedImputations, bounds.prevStartStr, bounds.prevEndStr]
+  )
+
+  const agroChargesPeriod = useMemo(
+    () =>
+      scopedImputations.filter((imp) => {
+        if (isRecetteImp(imp)) return false
+        const d = getImpDate(imp)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [scopedImputations, bounds.startStr, bounds.endStr]
+  )
+
+  const totalRecettesPeriod = useMemo(
+    () => agroRecettesPeriod.reduce((s, x: any) => s + (Number(x.montant) || 0), 0),
+    [agroRecettesPeriod]
+  )
+  const totalRecettesPrev = useMemo(
+    () => agroRecettesPrev.reduce((s, x: any) => s + (Number(x.montant) || 0), 0),
+    [agroRecettesPrev]
+  )
+  const agroEvolution = useMemo(
+    () => calcPercentEvolution(totalRecettesPeriod, totalRecettesPrev),
+    [totalRecettesPeriod, totalRecettesPrev]
+  )
+  const totalChargesPeriod = useMemo(
+    () => agroChargesPeriod.reduce((s, x: any) => s + (Number(x.montant) || 0), 0),
+    [agroChargesPeriod]
+  )
+  const agroRevenueSeries = useMemo(
+    () =>
+      buildDailyRevenueSeries(
+        agroRecettesPeriod,
+        bounds,
+        getImpDate,
+        (x: any) => Number(x.montant) || 0,
+        (x: any) => x.created_at
+      ),
+    [agroRecettesPeriod, bounds]
+  )
+  const agroCategorySlices = useMemo(
+    () =>
+      buildCategoryDistribution(
+        agroRecettesPeriod,
+        (x: any) => x.atelier_nom || x.categorie || 'Production Agro',
+        (x: any) => Number(x.montant) || 0
+      ),
+    [agroRecettesPeriod]
+  )
+  const agroHistogram = useMemo(
+    () =>
+      buildReceiptsVsExpensesSeries(
+        agroRecettesPeriod,
+        agroChargesPeriod,
+        bounds,
+        getImpDate,
+        (x: any) => Number(x.montant) || 0,
+        getImpDate,
+        (x: any) => Number(x.montant) || 0
+      ),
+    [agroRecettesPeriod, agroChargesPeriod, bounds]
+  )
+
   return (
     <div className="p-4 sm:p-6 max-w-7xl mx-auto space-y-6">
       {/* En-tête */}
@@ -291,7 +407,7 @@ export default function AgroDashboardPage() {
             Pilotage Agro-Business & Élevage
           </h1>
           <p className="text-sm text-slate-500 mt-1">
-            Bonjour {user?.full_name || 'Responsable'} — Vue consolidée de vos cultures, élevages, stocks, alertes et rentabilité réelle
+            Bonjour {user?.full_name || 'Responsable'} — Vue consolidée de vos cultures, élevages, stocks, alertes et recettes d'exploitation
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -340,13 +456,27 @@ export default function AgroDashboardPage() {
         </div>
       </div>
 
-      {/* KPIs Exécutifs */}
+      {/* Filtre de Période */}
+      <SectorPeriodFilterBar
+        preset={periodPreset}
+        onPresetChange={setPeriodPreset}
+        customStart={customStart}
+        customEnd={customEnd}
+        onCustomStartChange={setCustomStart}
+        onCustomEndChange={setCustomEnd}
+        bounds={bounds}
+      />
+
+      {/* KPIs Exécutifs (Zéro marge affichée) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
-          <div className="text-xs font-bold text-slate-500">Chiffre d’Affaires & Résultat Net</div>
-          <div className="text-2xl font-black mt-1 text-emerald-600">{fmt(report.total_recettes)}</div>
-          <div className={clsx('text-xs font-bold mt-0.5', report.resultat_net_consolide >= 0 ? 'text-emerald-700' : 'text-rose-600')}>
-            Résultat net : {fmt(report.resultat_net_consolide)} ({report.taux_marge_consolide_pct}%)
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-1">
+          <div className="text-xs font-bold text-slate-500">Chiffre d’Affaires ({bounds.label})</div>
+          <div className="text-2xl font-black text-emerald-600">{fmt(totalRecettesPeriod)}</div>
+          <div className="flex items-center justify-between gap-2 pt-0.5">
+            <EvolutionPill evolution={agroEvolution} comparisonLabel={bounds.comparisonLabel} />
+          </div>
+          <div className="text-[11px] text-slate-500">
+            Charges période : <strong className="text-rose-600">{fmt(totalChargesPeriod)}</strong>
           </div>
         </div>
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
@@ -399,6 +529,37 @@ export default function AgroDashboardPage() {
           )
         })}
       </div>
+
+      {/* Graphiques Permanents Agro-Business */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-7">
+          <RevenueEvolutionChart
+            title="Évolution des Recettes Agro-Business"
+            subtitle={`Période : ${bounds.label} • ${expNom}`}
+            series={agroRevenueSeries}
+            totalAmount={totalRecettesPeriod}
+            evolution={agroEvolution}
+            comparisonLabel={bounds.comparisonLabel}
+            accentColor="#10b981"
+          />
+        </div>
+        <div className="lg:col-span-5">
+          <CategoryDonutChart
+            title="Répartition des Recettes par Atelier"
+            subtitle="Cultures, élevages et ventes commercialisables"
+            slices={agroCategorySlices}
+          />
+        </div>
+      </div>
+
+      <ReceiptsExpensesHistogram
+        title="Recettes vs Charges d'Exploitation"
+        subtitle={`Imputations financières réelles sur ${bounds.label}`}
+        buckets={agroHistogram}
+        totalRecettes={totalRecettesPeriod}
+        totalDepenses={totalChargesPeriod}
+        depensesLabel="Charges"
+      />
 
       {/* Grille principale : Centre d'alertes + Comparatif Ateliers */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -484,8 +645,8 @@ export default function AgroDashboardPage() {
                         <span className="font-black">{a.atelier_nom}</span>
                         <span className="text-[11px] text-slate-400 ml-2">{a.exploitation_nom}</span>
                       </div>
-                      <span className={clsx('font-black', a.resultat_net >= 0 ? 'text-emerald-600' : 'text-rose-600')}>
-                        {fmt(a.resultat_net)} ({a.taux_marge_pct}%)
+                      <span className="font-black text-emerald-700">
+                        {fmt(a.recettes_totales)}
                       </span>
                     </div>
                     <div className="space-y-1">

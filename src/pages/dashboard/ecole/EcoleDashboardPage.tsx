@@ -2,7 +2,22 @@
 // GESTIO 229 SaaS — Dashboard Exécutif École & Centre de Formation
 // =============================================================================
 
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useMemo } from 'react'
+import { extractCotonouDate } from '../../../services/hubFinancialService'
+import {
+  SectorPeriodPreset,
+  computePeriodBounds,
+  calcPercentEvolution,
+  buildDailyRevenueSeries,
+  buildCategoryDistribution,
+  getCotonouTodayStr,
+} from '../../../lib/sectorDashboardMetrics'
+import { SectorPeriodFilterBar } from '../../../components/dashboard/sector/SectorPeriodFilterBar'
+import {
+  RevenueEvolutionChart,
+  CategoryDonutChart,
+  HorizontalRankBarChart,
+} from '../../../components/dashboard/sector/SectorChartsSuite'
 import {
   GraduationCap, Users, DollarSign, Calendar, BookOpen,
   Award, TrendingUp, AlertTriangle, CheckCircle2, Clock,
@@ -23,6 +38,13 @@ export const EcoleDashboardPage: React.FC = () => {
   const { isScolaire, isFormationPro, isMixte, typeEtablissement } = useEcoleConfig()
 
   const [loading, setLoading] = useState(true)
+  const [periodPreset, setPeriodPreset] = useState<SectorPeriodPreset>('month')
+  const [customStart, setCustomStart] = useState<string>(() => getCotonouTodayStr())
+  const [customEnd, setCustomEnd] = useState<string>(() => getCotonouTodayStr())
+  const bounds = useMemo(
+    () => computePeriodBounds(periodPreset, customStart, customEnd),
+    [periodPreset, customStart, customEnd]
+  )
   const [anneeActive, setAnneeActive] = useState<any>(null)
   const [eleves, setEleves] = useState<any[]>([])
   const [paiements, setPaiements] = useState<any[]>([])
@@ -41,7 +63,7 @@ export const EcoleDashboardPage: React.FC = () => {
         const [annee, el, paie, abs, cls, form, sess, cert] = await Promise.all([
           getActiveSchoolYear(companyId).catch(() => null),
           getElevesApprenants(companyId).catch(() => []),
-          getPaiementsRecus(companyId, { limit: 10 }).catch(() => []),
+          getPaiementsRecus(companyId, { limit: 500 }).catch(() => []),
           getAbsencesRetards(companyId).catch(() => []),
           getClasses(companyId).catch(() => []),
           getFormationsCatalogue(companyId).catch(() => []),
@@ -83,6 +105,86 @@ export const EcoleDashboardPage: React.FC = () => {
   const fmtMoney = (val: number) => {
     return new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 0 }).format(val) + ' FCFA'
   }
+
+  const getPaieDate = (p: any) => extractCotonouDate(p.date_paiement, p.created_at)
+  const paiementsPeriod = useMemo(
+    () =>
+      paiements.filter((p) => {
+        const d = getPaieDate(p)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [paiements, bounds.startStr, bounds.endStr]
+  )
+  const paiementsPrev = useMemo(
+    () =>
+      paiements.filter((p) => {
+        const d = getPaieDate(p)
+        return d >= bounds.prevStartStr && d <= bounds.prevEndStr
+      }),
+    [paiements, bounds.prevStartStr, bounds.prevEndStr]
+  )
+  const totalEncaissePeriod = paiementsPeriod.reduce(
+    (s, p) => s + (Number(p.montant_paye ?? p.montant ?? 0)),
+    0
+  )
+  const totalEncaissePrev = paiementsPrev.reduce(
+    (s, p) => s + (Number(p.montant_paye ?? p.montant ?? 0)),
+    0
+  )
+  const scolariteEvolution = useMemo(
+    () => calcPercentEvolution(totalEncaissePeriod, totalEncaissePrev),
+    [totalEncaissePeriod, totalEncaissePrev]
+  )
+  const scolariteSeries = useMemo(
+    () =>
+      buildDailyRevenueSeries(
+        paiementsPeriod,
+        bounds,
+        getPaieDate,
+        (p) => Number(p.montant_paye ?? p.montant ?? 0),
+        (p) => p.created_at
+      ),
+    [paiementsPeriod, bounds]
+  )
+  const effectifSlices = useMemo(() => {
+    const classNames = new Map<string, string>()
+    classes.forEach((c) => {
+      if (c.id) classNames.set(String(c.id), c.nom || c.libelle || 'Classe')
+    })
+    return buildCategoryDistribution(
+      eleves,
+      (e) =>
+        e.classe_nom ||
+        (e.classe_id && classNames.get(String(e.classe_id))) ||
+        e.niveau ||
+        'Non affecté',
+      () => 1
+    )
+  }, [eleves, classes])
+  const recouvrementByClasse = useMemo(() => {
+    const classNames = new Map<string, string>()
+    classes.forEach((c) => {
+      if (c.id) classNames.set(String(c.id), c.nom || c.libelle || 'Classe')
+    })
+    const map = new Map<string, number>()
+    eleves.forEach((e) => {
+      const cls =
+        e.classe_nom ||
+        (e.classe_id && classNames.get(String(e.classe_id))) ||
+        e.niveau ||
+        'Classe'
+      map.set(cls, (map.get(cls) || 0) + (Number(e.frais_scolarite_paye) || 0))
+    })
+    return Array.from(map.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([label, val]) => ({
+        label,
+        value: val,
+        formattedValue: fmtMoney(val),
+        color: '#65a30d',
+      }))
+  }, [eleves, classes])
 
   return (
     <div className="space-y-6">
@@ -132,6 +234,17 @@ export const EcoleDashboardPage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* ── FILTRE DE PÉRIODE ── */}
+      <SectorPeriodFilterBar
+        preset={periodPreset}
+        onPresetChange={setPeriodPreset}
+        customStart={customStart}
+        customEnd={customEnd}
+        onCustomStartChange={setCustomStart}
+        onCustomEndChange={setCustomEnd}
+        bounds={bounds}
+      />
 
       {/* ── KPI GRID ── */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -226,6 +339,36 @@ export const EcoleDashboardPage: React.FC = () => {
           </p>
         </div>
       </div>
+
+      {/* ── GRAPHIQUES PERMANENTS ÉCOLE ── */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-7">
+          <RevenueEvolutionChart
+            title="Évolution des Encaissements Scolarité & Formation"
+            subtitle={`Période : ${bounds.label}`}
+            series={scolariteSeries}
+            totalAmount={totalEncaissePeriod}
+            evolution={scolariteEvolution}
+            comparisonLabel={bounds.comparisonLabel}
+            accentColor="#65a30d"
+          />
+        </div>
+        <div className="lg:col-span-5">
+          <CategoryDonutChart
+            title="Répartition des Effectifs par Classe / Filière"
+            subtitle="Distribution des inscrits"
+            slices={effectifSlices}
+          />
+        </div>
+      </div>
+
+      <HorizontalRankBarChart
+        title="Frais Encaissés par Classe / Niveau"
+        subtitle="Montant réel collecté sur les inscriptions actives"
+        items={recouvrementByClasse}
+        emptyLabel="Aucun frais encaissé enregistré."
+        icon={<GraduationCap className="w-4 h-4 text-lime-600" />}
+      />
 
       {/* ── BARRE DE PROGRESSION DU RECOUVREMENT FINANCIER ── */}
       <div className="bg-white dark:bg-slate-900 rounded-2xl p-5 border border-slate-200 dark:border-slate-800">

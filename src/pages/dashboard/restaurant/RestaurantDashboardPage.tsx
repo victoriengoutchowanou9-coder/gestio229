@@ -1,68 +1,117 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import {
-  UtensilsCrossed, TrendingUp, Users, DollarSign, Clock, ChefHat,
-  Wine, CheckCircle2, AlertTriangle, ArrowUpRight, Flame, Scale,
-  Layers, ShoppingBag, RefreshCw, ChevronRight, Award, Trash2
+  UtensilsCrossed,
+  TrendingUp,
+  Users,
+  DollarSign,
+  ChefHat,
+  Wine,
+  Flame,
+  ShoppingBag,
+  RefreshCw,
+  Trash2,
 } from 'lucide-react'
 import { useTenant } from '../../../hooks/useTenant'
-import { useUIStore } from '../../../store/uiStore'
 import { formatFCFA } from '../../../utils/tax'
 import { Link } from 'react-router-dom'
 import clsx from 'clsx'
+import { extractCotonouDate } from '../../../services/hubFinancialService'
+import {
+  SectorPeriodPreset,
+  computePeriodBounds,
+  calcPercentEvolution,
+  buildDailyRevenueSeries,
+  buildCategoryDistribution,
+  buildReceiptsVsExpensesSeries,
+  getExpenseCotonouDate,
+  getCotonouTodayStr,
+  isCancelledStatus,
+} from '../../../lib/sectorDashboardMetrics'
+import { SectorPeriodFilterBar } from '../../../components/dashboard/sector/SectorPeriodFilterBar'
+import {
+  RevenueEvolutionChart,
+  CategoryDonutChart,
+  ReceiptsExpensesHistogram,
+  HorizontalRankBarChart,
+  EvolutionPill,
+} from '../../../components/dashboard/sector/SectorChartsSuite'
 
 const fmt = (n: number) => formatFCFA(n)
 
 export const RestaurantDashboardPage: React.FC = () => {
   const { companyId, sectorSlug, supabaseTenant } = useTenant()
-  const { toast } = useUIStore()
 
   const [loading, setLoading] = useState(true)
+  const [periodPreset, setPeriodPreset] = useState<SectorPeriodPreset>('month')
+  const [customStart, setCustomStart] = useState<string>(() => getCotonouTodayStr())
+  const [customEnd, setCustomEnd] = useState<string>(() => getCotonouTodayStr())
+
+  const bounds = useMemo(
+    () => computePeriodBounds(periodPreset, customStart, customEnd),
+    [periodPreset, customStart, customEnd]
+  )
+
   const [tables, setTables] = useState<any[]>([])
   const [commandes, setCommandes] = useState<any[]>([])
   const [kdsLignes, setKdsLignes] = useState<any[]>([])
+  const [allLignes, setAllLignes] = useState<any[]>([])
   const [pertes, setPertes] = useState<any[]>([])
   const [serveurs, setServeurs] = useState<any[]>([])
   const [sessionsServeurs, setSessionsServeurs] = useState<any[]>([])
   const [fiches, setFiches] = useState<any[]>([])
   const [expenses, setExpenses] = useState<any[]>([])
-  const [destockLog, setDestockLog] = useState<any[]>([])
 
   const loadData = useCallback(async () => {
     if (!companyId) return
     setLoading(true)
     try {
-      const [tabRes, cmdRes, kdsRes, prtRes, srvRes, fchRes, sessRes, expRes, dstRes] = await Promise.all([
-        supabaseTenant('restaurant_tables').select('*'),
-        supabaseTenant('restaurant_commandes').select('*').order('created_at', { ascending: false }).limit(50),
-        supabaseTenant('restaurant_commande_lignes').select('*').neq('statut_preparation', 'SERVI').limit(20),
-        supabaseTenant('restaurant_pertes_gaspillage').select('*').order('date_constat', { ascending: false }).limit(10),
-        supabaseTenant('restaurant_serveurs').select('*').order('total_ventes', { ascending: false }),
-        supabaseTenant('restaurant_fiches_techniques').select('*'),
-        supabaseTenant('restaurant_sessions_serveurs').select('*').order('created_at', { ascending: false }).limit(20),
-        supabaseTenant('expenses').select('*').limit(100),
-        supabaseTenant('restaurant_destockage_log').select('*').limit(200)
-      ])
+      const [tabRes, cmdRes, lignesRes, prtRes, srvRes, fchRes, sessRes, expRes] =
+        await Promise.all([
+          supabaseTenant('restaurant_tables').select('*'),
+          supabaseTenant('restaurant_commandes')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(800),
+          supabaseTenant('restaurant_commande_lignes')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(1200),
+          supabaseTenant('restaurant_pertes_gaspillage')
+            .select('*')
+            .order('date_constat', { ascending: false })
+            .limit(200),
+          supabaseTenant('restaurant_serveurs')
+            .select('*')
+            .order('total_ventes', { ascending: false }),
+          supabaseTenant('restaurant_fiches_techniques').select('*'),
+          supabaseTenant('restaurant_sessions_serveurs')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(200),
+          supabaseTenant('expenses').select('*').limit(500),
+        ])
 
+      const allL = lignesRes.data || []
       setTables(tabRes.data || [])
       setCommandes(cmdRes.data || [])
-      setKdsLignes(kdsRes.data || [])
+      setAllLignes(allL)
+      setKdsLignes(allL.filter((l: any) => l.statut_preparation !== 'SERVI').slice(0, 20))
       setPertes(prtRes.data || [])
       setServeurs(srvRes.data || [])
-      setFiches(fchRes.data || [])
       setSessionsServeurs(sessRes.data || [])
+      setFiches(fchRes.data || [])
       setExpenses(expRes.data || [])
-      setDestockLog(dstRes.data || [])
     } catch (err: any) {
       console.error('[RestaurantDashboard] Erreur chargement:', err.message)
       setTables([])
       setCommandes([])
+      setAllLignes([])
       setKdsLignes([])
       setPertes([])
       setServeurs([])
       setFiches([])
       setSessionsServeurs([])
       setExpenses([])
-      setDestockLog([])
     } finally {
       setLoading(false)
     }
@@ -72,43 +121,83 @@ export const RestaurantDashboardPage: React.FC = () => {
     loadData()
   }, [loadData])
 
+  const validCommandes = useMemo(
+    () => commandes.filter((c) => !isCancelledStatus(c.statut)),
+    [commandes]
+  )
+
+  const getCmdDate = (c: any) => extractCotonouDate(c.date_commande, c.created_at)
+
+  const cmdsPeriod = useMemo(
+    () =>
+      validCommandes.filter((c) => {
+        const d = getCmdDate(c)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [validCommandes, bounds.startStr, bounds.endStr]
+  )
+
+  const cmdsPrevPeriod = useMemo(
+    () =>
+      validCommandes.filter((c) => {
+        const d = getCmdDate(c)
+        return d >= bounds.prevStartStr && d <= bounds.prevEndStr
+      }),
+    [validCommandes, bounds.prevStartStr, bounds.prevEndStr]
+  )
+
+  const pertesPeriod = useMemo(
+    () =>
+      pertes.filter((p) => {
+        const d = extractCotonouDate(p.date_constat, p.created_at)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [pertes, bounds.startStr, bounds.endStr]
+  )
+
+  const expensesPeriod = useMemo(
+    () =>
+      expenses.filter((e) => {
+        if (isCancelledStatus(e.status || e.statut)) return false
+        const d = getExpenseCotonouDate(e)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [expenses, bounds.startStr, bounds.endStr]
+  )
+
   const kpis = useMemo(() => {
     const totalTables = tables.length
-    const occupTables = tables.filter(t => t.statut === 'OCCUPEE').length
+    const occupTables = tables.filter((t) => t.statut === 'OCCUPEE').length
     const txOccupation = totalTables > 0 ? Math.round((occupTables / totalTables) * 100) : 0
-
-    // CA en cours sur les tables actives
     const caEnCours = tables.reduce((acc, t) => acc + (Number(t.montant_actuel) || 0), 0)
 
-    // CA clôturé
-    const caCloture = commandes
-      .filter(c => c.statut === 'CLOTUREE' || c.statut_paiement === 'SOLDE')
-      .reduce((acc, c) => acc + (Number(c.total_ttc) || 0), 0)
+    const caPeriod = cmdsPeriod.reduce((acc, c) => acc + (Number(c.total_ttc) || 0), 0)
+    const caPrev = cmdsPrevPeriod.reduce((acc, c) => acc + (Number(c.total_ttc) || 0), 0)
+    const caEvolution = calcPercentEvolution(caPeriod, caPrev)
 
-    const totalCA = caCloture + caEnCours
-    const nbCommandes = commandes.length
-    const panierMoyen = nbCommandes > 0 ? Math.round(totalCA / nbCommandes) : 0
-    const totalPertes = pertes.reduce((acc, p) => acc + (Number(p.valeur_estimee) || 0), 0)
+    const nbCommandes = cmdsPeriod.length
+    const panierMoyen = nbCommandes > 0 ? Math.round(caPeriod / nbCommandes) : 0
+    const totalPertes = pertesPeriod.reduce((acc, p) => acc + (Number(p.valeur_estimee) || 0), 0)
+    const totalDepenses = expensesPeriod.reduce((acc, e) => acc + (Number(e.amount) || 0), 0)
 
-    // Calculs Food Cost réels issus des fiches techniques
-    const totalCoutMatiere = fiches.reduce((acc, f) => acc + (Number(f.cout_matiere_ligne) || 0), 0)
-    const nbPlats = new Set(fiches.map(f => f.plat_nom)).size
+    const totalCoutMatiere = fiches.reduce(
+      (acc, f) => acc + (Number(f.cout_matiere_ligne) || 0),
+      0
+    )
+    const nbPlats = new Set(fiches.map((f) => f.plat_nom)).size
     const coutMoyenPortion = nbPlats > 0 ? Math.round(totalCoutMatiere / nbPlats) : 0
 
-    const margeGlobalePct = totalCA > 0
-      ? Math.max(0, Math.round(((totalCA - totalPertes) / totalCA) * 100))
-      : 0
-
     const totalSoldeServeuses = sessionsServeurs
-      .filter(s => s.statut === 'OUVERTE')
+      .filter((s) => s.statut === 'OUVERTE')
       .reduce((acc, s) => acc + (Number(s.solde_restant_a_remettre) || 0), 0)
 
     const totalBoissonsConfiees = sessionsServeurs
-      .filter(s => s.statut === 'OUVERTE')
+      .filter((s) => s.statut === 'OUVERTE')
       .reduce((acc, s) => acc + (Number(s.total_boissons_confiees_ttc) || 0), 0)
 
     return {
-      totalCA,
+      caPeriod,
+      caEvolution,
       nbCommandes,
       panierMoyen,
       totalTables,
@@ -116,87 +205,115 @@ export const RestaurantDashboardPage: React.FC = () => {
       txOccupation,
       caEnCours,
       totalPertes,
+      totalDepenses,
       coutMoyenPortion,
-      margeGlobalePct,
       nbPlatsConfigures: nbPlats,
       totalSoldeServeuses,
-      totalBoissonsConfiees
+      totalBoissonsConfiees,
     }
-  }, [tables, commandes, pertes, fiches, sessionsServeurs])
+  }, [tables, cmdsPeriod, cmdsPrevPeriod, pertesPeriod, expensesPeriod, fiches, sessionsServeurs])
 
-  // Compte d'Exploitation Analytique Bar vs Cuisine (Exigence Pages 12-14)
-  const rentabilite = useMemo(() => {
-    let caBar = 0
-    let caCuisine = 0
+  // Courbe CA quotidienne Bar & Restaurant
+  const revenueSeries = useMemo(
+    () =>
+      buildDailyRevenueSeries(
+        cmdsPeriod,
+        bounds,
+        getCmdDate,
+        (c) => Number(c.total_ttc) || 0,
+        (c) => c.created_at
+      ),
+    [cmdsPeriod, bounds]
+  )
 
-    commandes.forEach(c => {
-      const circuit = c.circuit || 'BAR'
-      const total = Number(c.total_ttc) || 0
-      if (circuit === 'CUISINE') {
-        caCuisine += total
-      } else {
-        caBar += total
-      }
+  // Répartition des ventes par circuit / catégorie (Bar vs Cuisine / Famille)
+  const categorySlices = useMemo(() => {
+    const periodCmdIds = new Set(cmdsPeriod.map((c) => String(c.id)))
+    const linesInPeriod = allLignes.filter((l) => periodCmdIds.has(String(l.commande_id)))
+    if (linesInPeriod.length > 0) {
+      return buildCategoryDistribution(
+        linesInPeriod,
+        (l) => l.categorie || l.destination || 'Bar & Cuisine',
+        (l) => Number(l.sous_total || (Number(l.quantite || 1) * Number(l.prix_unitaire || 0))) || 0
+      )
+    }
+    return buildCategoryDistribution(
+      cmdsPeriod,
+      (c) => (c.circuit === 'CUISINE' ? 'Cuisine & Plats' : 'Bar & Boissons'),
+      (c) => Number(c.total_ttc) || 0
+    )
+  }, [cmdsPeriod, allLignes])
+
+  // Histogramme Recettes vs Dépenses
+  const receiptsVsExpensesSeries = useMemo(
+    () =>
+      buildReceiptsVsExpensesSeries(
+        cmdsPeriod,
+        expensesPeriod,
+        bounds,
+        getCmdDate,
+        (c) => Number(c.total_ttc) || 0,
+        getExpenseCotonouDate,
+        (e) => Number(e.amount) || 0
+      ),
+    [cmdsPeriod, expensesPeriod, bounds]
+  )
+
+  // Chiffre d'affaires par Serveuse (commandes ou sessions sur la période)
+  const serveusesRank = useMemo(() => {
+    const nameById = new Map<string, string>()
+    serveurs.forEach((s) => {
+      if (s.id) nameById.set(String(s.id), s.nom || s.full_name || 'Serveuse')
     })
 
-    const coutCuisine = destockLog.reduce((acc: number, d: any) => acc + (Number(d.total_cout) || 0), 0)
-    const coutBar = Math.round(caBar * 0.55) // Estimation rigoureuse basée sur coef brasserie moyen
-
-    const margeBruteBar = Math.max(0, caBar - coutBar)
-    const margeBruteCuisine = Math.max(0, caCuisine - coutCuisine)
-    const margeBruteTotale = margeBruteBar + margeBruteCuisine
-
-    let depensesBar = 0
-    let depensesCuisine = 0
-
-    expenses.forEach((e: any) => {
-      const montant = Number(e.amount) || 0
-      const notes = (e.notes || '').toUpperCase()
-      if (notes.includes('[SECTEUR:BAR]')) {
-        depensesBar += montant
-      } else if (notes.includes('[SECTEUR:CUISINE]')) {
-        depensesCuisine += montant
-      } else if (notes.includes('[SECTEUR:COMMUN')) {
-        const match = notes.match(/\[SECTEUR:COMMUN:(\d+)\/(\d+)\]/)
-        const pctB = match ? Number(match[1]) : 50
-        const pctC = match ? Number(match[2]) : 50
-        depensesBar += Math.round(montant * pctB / 100)
-        depensesCuisine += Math.round(montant * pctC / 100)
-      } else {
-        depensesBar += Math.round(montant * 0.5)
-        depensesCuisine += Math.round(montant * 0.5)
-      }
+    const caMap = new Map<string, { name: string; ca: number; count: number }>()
+    cmdsPeriod.forEach((c) => {
+      const sid = String(c.serveur_id || c.serveuse_id || c.serveur_nom || '')
+      const sName =
+        c.serveur_nom ||
+        c.serveuse_nom ||
+        (c.serveur_id && nameById.get(String(c.serveur_id))) ||
+        ''
+      if (!sName && !sid) return
+      const key = sName || sid
+      const cur = caMap.get(key) || { name: key, ca: 0, count: 0 }
+      cur.ca += Number(c.total_ttc) || 0
+      cur.count += 1
+      caMap.set(key, cur)
     })
 
-    const netBar = margeBruteBar - depensesBar
-    const netCuisine = margeBruteCuisine - depensesCuisine
-    const netTotal = netBar + netCuisine
-
-    return {
-      caBar,
-      caCuisine,
-      caTotal: caBar + caCuisine,
-      coutBar,
-      coutCuisine,
-      coutTotal: coutBar + coutCuisine,
-      margeBruteBar,
-      margeBruteCuisine,
-      margeBruteTotale,
-      margeBruteBarPct: caBar > 0 ? Math.round((margeBruteBar / caBar) * 100) : 0,
-      margeBruteCuisinePct: caCuisine > 0 ? Math.round((margeBruteCuisine / caCuisine) * 100) : 0,
-      depensesBar,
-      depensesCuisine,
-      depensesTotal: depensesBar + depensesCuisine,
-      netBar,
-      netCuisine,
-      netTotal,
-      netBarPct: caBar > 0 ? Math.round((netBar / caBar) * 100) : 0,
-      netCuisinePct: caCuisine > 0 ? Math.round((netCuisine / caCuisine) * 100) : 0
+    // Compléter avec sessions serveuses de la période si commandes n'ont pas de serveur_id
+    if (caMap.size === 0) {
+      sessionsServeurs.forEach((sess) => {
+        const d = extractCotonouDate(sess.date_session, sess.created_at)
+        if (d < bounds.startStr || d > bounds.endStr) return
+        const sName =
+          sess.serveuse_nom ||
+          (sess.serveuse_id && nameById.get(String(sess.serveuse_id))) ||
+          'Serveuse'
+        const val = Number(sess.total_boissons_confiees_ttc) || 0
+        if (val <= 0) return
+        const cur = caMap.get(sName) || { name: sName, ca: 0, count: 0 }
+        cur.ca += val
+        cur.count += 1
+        caMap.set(sName, cur)
+      })
     }
-  }, [commandes, destockLog, expenses])
+
+    return Array.from(caMap.values())
+      .sort((a, b) => b.ca - a.ca)
+      .slice(0, 8)
+      .map((item, idx) => ({
+        label: item.name,
+        sublabel: `${item.count} service(s) / commande(s)`,
+        value: item.ca,
+        formattedValue: fmt(item.ca),
+        color: idx === 0 ? '#e11d48' : '#2563eb',
+      }))
+  }, [cmdsPeriod, serveurs, sessionsServeurs, bounds])
 
   return (
-    <div className="space-y-6 animate-fadeIn">
+    <div className="space-y-6 animate-fadeIn pb-10">
       {/* En-tête */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-gradient-to-r from-slate-900 via-rose-950 to-slate-900 text-white p-6 rounded-3xl shadow-xl border border-rose-900/30">
         <div>
@@ -210,14 +327,14 @@ export const RestaurantDashboardPage: React.FC = () => {
             Tableau de Bord Exploitation
           </h1>
           <p className="text-xs text-slate-300 mt-1">
-            Vision en temps réel du service : additions en cours, occupation de salle, tickets cuisine et rentabilité
+            Vision en temps réel du service : chiffre d'affaires, performances serveuses, recettes, dépenses et tables
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={loadData}
-            className="p-2.5 bg-white/10 hover:bg-white/20 text-white rounded-2xl transition"
+            className="p-2.5 bg-white/10 hover:bg-white/20 text-white rounded-2xl transition cursor-pointer"
             title="Rafraîchir les données"
           >
             <RefreshCw className={clsx('w-4 h-4', loading && 'animate-spin')} />
@@ -243,43 +360,61 @@ export const RestaurantDashboardPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Cartes KPI Principales */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-        {/* CA Global */}
-        <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm">
-          <div className="flex items-center justify-between text-slate-400 mb-2">
-            <span className="text-[10px] font-bold uppercase tracking-wider">CA Réalisé (Aujourd'hui)</span>
+      {/* Filtre de Période */}
+      <SectorPeriodFilterBar
+        preset={periodPreset}
+        onPresetChange={setPeriodPreset}
+        customStart={customStart}
+        customEnd={customEnd}
+        onCustomStartChange={setCustomStart}
+        onCustomEndChange={setCustomEnd}
+        bounds={bounds}
+      />
+
+      {/* Cartes KPI Principales (Sans aucune marge) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm space-y-2">
+          <div className="flex items-center justify-between text-slate-400">
+            <span className="text-[10px] font-bold uppercase tracking-wider">
+              CA Période ({bounds.label})
+            </span>
             <DollarSign className="w-4 h-4 text-rose-600" />
           </div>
-          <p className="text-2xl font-black text-slate-900 font-mono">{fmt(kpis.totalCA)}</p>
-          <p className="text-[11px] text-emerald-600 font-bold mt-1">
-            Dont {fmt(kpis.caEnCours)} sur tables en cours
-          </p>
+          <p className="text-2xl font-black text-slate-900 font-mono">{fmt(kpis.caPeriod)}</p>
+          <div className="flex items-center justify-between gap-2">
+            <EvolutionPill evolution={kpis.caEvolution} comparisonLabel={bounds.comparisonLabel} />
+            <span className="text-[11px] text-emerald-600 font-bold">
+              En cours : {fmt(kpis.caEnCours)}
+            </span>
+          </div>
         </div>
 
-        {/* Taux Occupation Salle */}
         <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm">
           <div className="flex items-center justify-between text-slate-400 mb-2">
             <span className="text-[10px] font-bold uppercase tracking-wider">Occupation des Tables</span>
             <Users className="w-4 h-4 text-indigo-600" />
           </div>
           <div className="flex items-baseline gap-2">
-            <p className="text-2xl font-black text-indigo-700 font-mono">{kpis.occupTables} / {kpis.totalTables}</p>
+            <p className="text-2xl font-black text-indigo-700 font-mono">
+              {kpis.occupTables} / {kpis.totalTables}
+            </p>
             <span className="text-xs font-bold text-slate-500">({kpis.txOccupation}%)</span>
           </div>
-          {/* Barre progression visuelle */}
           <div className="w-full bg-slate-100 h-2 rounded-full mt-2 overflow-hidden">
             <div
               className={clsx(
                 'h-full rounded-full transition-all duration-500',
-                kpis.txOccupation >= 80 ? 'bg-rose-500' : kpis.txOccupation >= 50 ? 'bg-amber-500' : 'bg-emerald-500'
+                kpis.txOccupation >= 80
+                  ? 'bg-rose-500'
+                  : kpis.txOccupation >= 50
+                  ? 'bg-amber-500'
+                  : 'bg-emerald-500'
               )}
               style={{ width: `${kpis.txOccupation}%` }}
             />
           </div>
         </div>
 
-        {/* Panier Moyen */}
         <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm">
           <div className="flex items-center justify-between text-slate-400 mb-2">
             <span className="text-[10px] font-bold uppercase tracking-wider">Panier Moyen / Addition</span>
@@ -287,25 +422,35 @@ export const RestaurantDashboardPage: React.FC = () => {
           </div>
           <p className="text-2xl font-black text-emerald-700 font-mono">{fmt(kpis.panierMoyen)}</p>
           <p className="text-[11px] text-slate-400 font-semibold mt-1">
-            Sur {kpis.nbCommandes} commandes enregistrées
+            Sur {kpis.nbCommandes} commande(s)
           </p>
         </div>
 
-        {/* Pertes & Casses */}
         <div className="bg-rose-50/60 p-5 rounded-3xl border border-rose-200/80 shadow-sm">
           <div className="flex items-center justify-between text-rose-800 mb-2">
-            <span className="text-[10px] font-bold uppercase tracking-wider">Pertes & Casses (Jour)</span>
+            <span className="text-[10px] font-bold uppercase tracking-wider">Pertes & Casses ({bounds.label})</span>
             <Trash2 className="w-4 h-4 text-rose-600" />
           </div>
           <p className="text-2xl font-black text-rose-600 font-mono">{fmt(kpis.totalPertes)}</p>
           <p className="text-[11px] text-rose-700 font-semibold mt-1">
-            Verres brisés & offerts contrôlés
+            Verres brisés & avaries enregistrées
           </p>
         </div>
       </div>
 
-      {/* Ratios Restauration Réels & Suivi des Comptes Serveuses */}
+      {/* Indicateurs Opérationnels Complémentaires (Sans aucune marge) */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+        <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm flex items-center justify-between">
+          <div>
+            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Dépenses Enregistrées</span>
+            <p className="text-2xl font-black text-rose-600 font-mono mt-0.5">{fmt(kpis.totalDepenses)}</p>
+            <p className="text-[11px] text-slate-500 mt-1">Charges sur {bounds.label}</p>
+          </div>
+          <div className="w-12 h-12 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center">
+            <TrendingUp className="w-6 h-6" />
+          </div>
+        </div>
+
         <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm flex items-center justify-between">
           <div>
             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Coût Matière / Portion</span>
@@ -313,7 +458,9 @@ export const RestaurantDashboardPage: React.FC = () => {
               {kpis.coutMoyenPortion > 0 ? fmt(kpis.coutMoyenPortion) : '0 FCFA'}
             </p>
             <p className="text-[11px] text-slate-500 mt-1">
-              {kpis.nbPlatsConfigures > 0 ? `${kpis.nbPlatsConfigures} recette(s) configurée(s)` : 'Dans Fiches & Recettes'}
+              {kpis.nbPlatsConfigures > 0
+                ? `${kpis.nbPlatsConfigures} recette(s) configurée(s)`
+                : 'Dans Fiches & Recettes'}
             </p>
           </div>
           <div className="w-12 h-12 rounded-2xl bg-orange-50 text-orange-600 flex items-center justify-center">
@@ -324,10 +471,10 @@ export const RestaurantDashboardPage: React.FC = () => {
         <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm flex items-center justify-between">
           <div>
             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Boissons Confiées Bar</span>
-            <p className="text-2xl font-black text-indigo-600 font-mono mt-0.5">{fmt(kpis.totalBoissonsConfiees)}</p>
-            <p className="text-[11px] text-slate-500 mt-1">
-              Valeur totale confiée aux serveuses
+            <p className="text-2xl font-black text-indigo-600 font-mono mt-0.5">
+              {fmt(kpis.totalBoissonsConfiees)}
             </p>
+            <p className="text-[11px] text-slate-500 mt-1">Sessions serveuses ouvertes</p>
           </div>
           <div className="w-12 h-12 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
             <Wine className="w-6 h-6" />
@@ -337,35 +484,67 @@ export const RestaurantDashboardPage: React.FC = () => {
         <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm flex items-center justify-between">
           <div>
             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Solde Dû par Serveuses</span>
-            <p className={clsx('text-2xl font-black font-mono mt-0.5', kpis.totalSoldeServeuses > 0 ? 'text-rose-600' : 'text-emerald-600')}>
+            <p
+              className={clsx(
+                'text-2xl font-black font-mono mt-0.5',
+                kpis.totalSoldeServeuses > 0 ? 'text-rose-600' : 'text-emerald-600'
+              )}
+            >
               {fmt(kpis.totalSoldeServeuses)}
             </p>
-            <p className="text-[11px] text-slate-500 mt-1">
-              Versements restant à remettre au gérant
-            </p>
+            <p className="text-[11px] text-slate-500 mt-1">À remettre au gérant</p>
           </div>
-          <div className="w-12 h-12 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center">
+          <div className="w-12 h-12 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center">
             <DollarSign className="w-6 h-6" />
           </div>
         </div>
+      </div>
 
-        <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
-            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Marge Brute Réalisée</span>
-            <p className="text-2xl font-black text-emerald-600 font-mono mt-0.5">{kpis.margeGlobalePct} %</p>
-            <p className="text-[11px] text-slate-500 mt-1">
-              Calculée sur le CA réel et pertes
-            </p>
-          </div>
-          <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
-            <TrendingUp className="w-6 h-6" />
-          </div>
+      {/* Graphiques Permanents Bar & Restaurant */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-7">
+          <RevenueEvolutionChart
+            title="Évolution du Chiffre d'Affaires Bar & Cuisine"
+            subtitle={`Période : ${bounds.label} • Commandes enregistrées`}
+            series={revenueSeries}
+            totalAmount={kpis.caPeriod}
+            evolution={kpis.caEvolution}
+            comparisonLabel={bounds.comparisonLabel}
+            accentColor="#e11d48"
+          />
+        </div>
+        <div className="lg:col-span-5">
+          <CategoryDonutChart
+            title="Ventes par Catégorie (Bar vs Cuisine)"
+            subtitle="Part de chaque famille de consommations"
+            slices={categorySlices}
+          />
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-6">
+          <HorizontalRankBarChart
+            title="Chiffre d'Affaires par Serveuse"
+            subtitle={`Classement réel sur ${bounds.label}`}
+            items={serveusesRank}
+            emptyLabel="Aucune commande attribuée à une serveuse sur cette période."
+            icon={<Users className="w-4 h-4 text-rose-600" />}
+          />
+        </div>
+        <div className="lg:col-span-6">
+          <ReceiptsExpensesHistogram
+            title="Recettes et Dépenses Bar / Restaurant"
+            subtitle={`Comparaison sur ${bounds.label}`}
+            buckets={receiptsVsExpensesSeries}
+            totalRecettes={kpis.caPeriod}
+            totalDepenses={kpis.totalDepenses}
+          />
         </div>
       </div>
 
       {/* Grille Double : Tables Actives + KDS Direct */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Colonne Gauche : Aperçu Rapide des Tables Occupées */}
         <div className="lg:col-span-7 bg-white rounded-3xl border border-slate-200 p-5 shadow-sm space-y-4">
           <div className="flex items-center justify-between">
             <h3 className="font-black text-slate-900 text-sm flex items-center gap-2">
@@ -377,36 +556,40 @@ export const RestaurantDashboardPage: React.FC = () => {
             </Link>
           </div>
 
-          {tables.filter(t => t.statut === 'OCCUPEE').length === 0 ? (
+          {tables.filter((t) => t.statut === 'OCCUPEE').length === 0 ? (
             <p className="text-xs text-slate-400 py-8 text-center bg-slate-50 rounded-2xl">
               Toutes les tables sont actuellement libres.
             </p>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {tables.filter(t => t.statut === 'OCCUPEE').map(t => (
-                <div key={t.id} className="p-4 rounded-2xl border border-rose-200/80 bg-rose-50/30 flex items-center justify-between">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono font-black text-xs text-rose-900 bg-rose-200 px-2 py-0.5 rounded-lg">
-                        {t.numero_table}
-                      </span>
-                      <span className="font-black text-xs text-slate-900">{t.nom || t.numero_table}</span>
+              {tables
+                .filter((t) => t.statut === 'OCCUPEE')
+                .map((t) => (
+                  <div
+                    key={t.id}
+                    className="p-4 rounded-2xl border border-rose-200/80 bg-rose-50/30 flex items-center justify-between"
+                  >
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-black text-xs text-rose-900 bg-rose-200 px-2 py-0.5 rounded-lg">
+                          {t.numero_table}
+                        </span>
+                        <span className="font-black text-xs text-slate-900">{t.nom || t.numero_table}</span>
+                      </div>
+                      <p className="text-[10px] text-slate-500 mt-1">{t.zone}</p>
                     </div>
-                    <p className="text-[10px] text-slate-500 mt-1">{t.zone}</p>
+                    <div className="text-right">
+                      <p className="text-xs text-slate-400 font-bold uppercase">Note</p>
+                      <p className="text-sm font-black font-mono text-rose-600">
+                        {fmt(Number(t.montant_actuel) || 0)}
+                      </p>
+                    </div>
                   </div>
-                  <div className="text-right">
-                    <p className="text-xs text-slate-400 font-bold uppercase">Note</p>
-                    <p className="text-sm font-black font-mono text-rose-600">
-                      {fmt(Number(t.montant_actuel) || 0)}
-                    </p>
-                  </div>
-                </div>
-              ))}
+                ))}
             </div>
           )}
         </div>
 
-        {/* Colonne Droite : Commandes en attente Cuisine & Bar */}
         <div className="lg:col-span-5 bg-white rounded-3xl border border-slate-200 p-5 shadow-sm space-y-4">
           <div className="flex items-center justify-between">
             <h3 className="font-black text-slate-900 text-sm flex items-center gap-2">
@@ -424,166 +607,36 @@ export const RestaurantDashboardPage: React.FC = () => {
                 Aucun plat en cours de préparation.
               </p>
             ) : (
-              kdsLignes.slice(0, 5).map(it => (
-                <div key={it.id} className="p-3 bg-slate-50 rounded-2xl border border-slate-100 flex items-center justify-between">
+              kdsLignes.slice(0, 5).map((it) => (
+                <div
+                  key={it.id}
+                  className="p-3 bg-slate-50 rounded-2xl border border-slate-100 flex items-center justify-between"
+                >
                   <div className="flex items-center gap-2.5">
                     <span className="w-6 h-6 rounded-lg bg-slate-200 text-slate-800 font-mono font-bold text-xs flex items-center justify-center">
                       {it.quantite}x
                     </span>
                     <div>
                       <p className="font-bold text-xs text-slate-900">{it.designation}</p>
-                      <p className="text-[10px] text-slate-400">Table {it.table_numero || '-'} • {it.destination}</p>
+                      <p className="text-[10px] text-slate-400">
+                        Table {it.table_numero || '-'} • {it.destination}
+                      </p>
                     </div>
                   </div>
-                  <span className={clsx(
-                    'text-[10px] font-black px-2 py-0.5 rounded-full',
-                    it.statut_preparation === 'PRET' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
-                  )}>
+                  <span
+                    className={clsx(
+                      'text-[10px] font-black px-2 py-0.5 rounded-full',
+                      it.statut_preparation === 'PRET'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-amber-100 text-amber-800'
+                    )}
+                  >
                     {it.statut_preparation}
                   </span>
                 </div>
               ))
             )}
           </div>
-        </div>
-      </div>
-
-      {/* Compte d'Exploitation Analytique Bar vs Cuisine & Maquis */}
-      <div className="bg-white rounded-3xl border border-slate-200 p-6 shadow-sm space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-4">
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              <h3 className="font-black text-slate-900 text-base">
-                📊 Compte d'Exploitation Analytique — Bar vs Cuisine & Maquis
-              </h3>
-            </div>
-            <p className="text-xs text-slate-500 mt-1">
-              Ventilation stricte et indépendante du Chiffre d'Affaires, du Déstockage matières premières / boissons et des charges d'exploitation.
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="text-[11px] font-bold px-3 py-1 bg-amber-50 text-amber-800 rounded-full border border-amber-200">
-              Règle : Stock Boissons ≠ Stock Matières Cuisine
-            </span>
-          </div>
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead>
-              <tr className="border-b border-slate-200 text-slate-500 uppercase font-black text-[10px] tracking-wider">
-                <th className="py-3 px-4">Poste Analytique</th>
-                <th className="py-3 px-4 text-right">🍷 Bar (Boissons)</th>
-                <th className="py-3 px-4 text-right">🍳 Cuisine (Plats & Maquis)</th>
-                <th className="py-3 px-4 text-right font-black text-slate-900">Total Établissement</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 font-medium">
-              {/* 1. CA */}
-              <tr className="hover:bg-slate-50/50 transition">
-                <td className="py-3 px-4 font-bold text-slate-900 flex items-center gap-2">
-                  <span className="w-2 h-2 rounded-full bg-blue-500" />
-                  1. Chiffre d'Affaires Réalisé (CA Ventes)
-                </td>
-                <td className="py-3 px-4 text-right font-mono font-bold text-blue-700">
-                  {fmt(rentabilite.caBar)}
-                </td>
-                <td className="py-3 px-4 text-right font-mono font-bold text-blue-700">
-                  {fmt(rentabilite.caCuisine)}
-                </td>
-                <td className="py-3 px-4 text-right font-mono font-black text-slate-900 bg-slate-50/70">
-                  {fmt(rentabilite.caTotal)}
-                </td>
-              </tr>
-
-              {/* 2. Coût Matières / Boissons */}
-              <tr className="hover:bg-slate-50/50 transition">
-                <td className="py-3 px-4 font-bold text-slate-700 flex items-center gap-2">
-                  <span className="w-2 h-2 rounded-full bg-rose-500" />
-                  2. Coût d'Achat des Ventes / Déstockage Matières
-                </td>
-                <td className="py-3 px-4 text-right font-mono text-rose-600">
-                  - {fmt(rentabilite.coutBar)}
-                </td>
-                <td className="py-3 px-4 text-right font-mono text-rose-600">
-                  - {fmt(rentabilite.coutCuisine)}
-                </td>
-                <td className="py-3 px-4 text-right font-mono font-black text-rose-700 bg-slate-50/70">
-                  - {fmt(rentabilite.coutTotal)}
-                </td>
-              </tr>
-
-              {/* 3. Marge Brute */}
-              <tr className="bg-emerald-50/40 font-bold border-y-2 border-emerald-100">
-                <td className="py-3.5 px-4 text-emerald-950 font-black flex items-center gap-2">
-                  <span className="w-2 h-2 rounded-full bg-emerald-600" />
-                  3. Marge Brute d'Exploitation
-                </td>
-                <td className="py-3.5 px-4 text-right font-mono font-black text-emerald-700">
-                  {fmt(rentabilite.margeBruteBar)}
-                  <span className="block text-[10px] text-emerald-600 font-bold">
-                    {rentabilite.margeBruteBarPct}% du CA
-                  </span>
-                </td>
-                <td className="py-3.5 px-4 text-right font-mono font-black text-emerald-700">
-                  {fmt(rentabilite.margeBruteCuisine)}
-                  <span className="block text-[10px] text-emerald-600 font-bold">
-                    {rentabilite.margeBruteCuisinePct}% du CA
-                  </span>
-                </td>
-                <td className="py-3.5 px-4 text-right font-mono font-black text-emerald-900 bg-emerald-100/50">
-                  {fmt(rentabilite.margeBruteTotale)}
-                  <span className="block text-[10px] text-emerald-800 font-black">
-                    {rentabilite.caTotal > 0 ? Math.round((rentabilite.margeBruteTotale / rentabilite.caTotal) * 100) : 0}% du CA
-                  </span>
-                </td>
-              </tr>
-
-              {/* 4. Charges d'exploitation */}
-              <tr className="hover:bg-slate-50/50 transition">
-                <td className="py-3 px-4 font-bold text-slate-700 flex items-center gap-2">
-                  <span className="w-2 h-2 rounded-full bg-amber-500" />
-                  4. Charges d'Exploitation Ventilées (Énergie, Gaz, Charbon, Dépenses)
-                </td>
-                <td className="py-3 px-4 text-right font-mono text-amber-700">
-                  - {fmt(rentabilite.depensesBar)}
-                </td>
-                <td className="py-3 px-4 text-right font-mono text-amber-700">
-                  - {fmt(rentabilite.depensesCuisine)}
-                </td>
-                <td className="py-3 px-4 text-right font-mono font-black text-amber-800 bg-slate-50/70">
-                  - {fmt(rentabilite.depensesTotal)}
-                </td>
-              </tr>
-
-              {/* 5. Résultat Net */}
-              <tr className="bg-slate-900 text-white font-black">
-                <td className="py-4 px-4 text-xs font-black uppercase tracking-wider flex items-center gap-2">
-                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-400" />
-                  5. Résultat Net d'Exploitation Estimé
-                </td>
-                <td className={clsx("py-4 px-4 text-right font-mono text-sm", rentabilite.netBar >= 0 ? "text-emerald-400" : "text-rose-400")}>
-                  {fmt(rentabilite.netBar)}
-                  <span className="block text-[10px] text-slate-300 font-normal">
-                    {rentabilite.netBarPct}% rentabilité
-                  </span>
-                </td>
-                <td className={clsx("py-4 px-4 text-right font-mono text-sm", rentabilite.netCuisine >= 0 ? "text-emerald-400" : "text-rose-400")}>
-                  {fmt(rentabilite.netCuisine)}
-                  <span className="block text-[10px] text-slate-300 font-normal">
-                    {rentabilite.netCuisinePct}% rentabilité
-                  </span>
-                </td>
-                <td className={clsx("py-4 px-4 text-right font-mono text-sm font-black bg-slate-950", rentabilite.netTotal >= 0 ? "text-emerald-300" : "text-rose-300")}>
-                  {fmt(rentabilite.netTotal)}
-                  <span className="block text-[10px] text-emerald-400 font-bold">
-                    {rentabilite.caTotal > 0 ? Math.round((rentabilite.netTotal / rentabilite.caTotal) * 100) : 0}% global
-                  </span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
         </div>
       </div>
     </div>

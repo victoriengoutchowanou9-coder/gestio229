@@ -10,6 +10,21 @@ import { useAuthStore } from '../../../store/authStore'
 import { useUIStore } from '../../../store/uiStore'
 import { formatFCFA } from '../../../utils/tax'
 import clsx from 'clsx'
+import { extractCotonouDate } from '../../../services/hubFinancialService'
+import {
+  SectorPeriodPreset,
+  computePeriodBounds,
+  calcPercentEvolution,
+  buildDailyRevenueSeries,
+  buildCategoryDistribution,
+  getCotonouTodayStr,
+} from '../../../lib/sectorDashboardMetrics'
+import { SectorPeriodFilterBar } from '../../../components/dashboard/sector/SectorPeriodFilterBar'
+import {
+  RevenueEvolutionChart,
+  CategoryDonutChart,
+  HorizontalRankBarChart,
+} from '../../../components/dashboard/sector/SectorChartsSuite'
 
 const fmt = (n: number) => formatFCFA(n)
 
@@ -19,6 +34,13 @@ export const MicrofinanceDashboardPage: React.FC = () => {
   const { toast } = useUIStore()
 
   const [loading, setLoading] = useState(true)
+  const [periodPreset, setPeriodPreset] = useState<SectorPeriodPreset>('month')
+  const [customStart, setCustomStart] = useState<string>(() => getCotonouTodayStr())
+  const [customEnd, setCustomEnd] = useState<string>(() => getCotonouTodayStr())
+  const bounds = useMemo(
+    () => computePeriodBounds(periodPreset, customStart, customEnd),
+    [periodPreset, customStart, customEnd]
+  )
   const [membres, setMembres] = useState<any[]>([])
   const [comptes, setComptes] = useState<any[]>([])
   const [credits, setCredits] = useState<any[]>([])
@@ -46,7 +68,7 @@ export const MicrofinanceDashboardPage: React.FC = () => {
         supabaseTenant('microfinance_comptes_epargne').select('*'),
         supabaseTenant('microfinance_credits').select('*'),
         supabaseTenant('microfinance_agents').select('*'),
-        supabaseTenant('microfinance_collectes_terrain').select('*').order('date_collecte', { ascending: false }).limit(20),
+        supabaseTenant('microfinance_collectes_terrain').select('*').order('date_collecte', { ascending: false }).limit(500),
         supabaseTenant('tontine_groupes').select('*'),
         supabaseTenant('microfinance_conformite_alertes').select('*').eq('statut', 'OUVERTE').limit(10),
         supabaseTenant('microfinance_tresorerie_comptes').select('*')
@@ -100,9 +122,9 @@ export const MicrofinanceDashboardPage: React.FC = () => {
     // Agents & Collectes
     const soldeAgentsDetenu = agents.reduce((sum, a) => sum + (Number(a.solde_especes_detenu) || 0), 0)
 
-    const aujourdhuiStr = new Date().toISOString().slice(0, 10)
+    const aujourdhuiStr = getCotonouTodayStr()
     const collecteJour = collectes
-      .filter(c => String(c.date_collecte).slice(0, 10) === aujourdhuiStr)
+      .filter(c => extractCotonouDate(c.date_collecte, c.created_at) === aujourdhuiStr)
       .reduce((sum, c) => sum + (Number(c.montant) || 0), 0)
 
     // Trésorerie globale multi-canaux
@@ -122,6 +144,66 @@ export const MicrofinanceDashboardPage: React.FC = () => {
       nbAlertesOuvertes: alertes.length
     }
   }, [membres, comptes, credits, agents, collectes, tontines, alertes, tresoComptes])
+
+  const getColDate = (c: any) => extractCotonouDate(c.date_collecte, c.created_at)
+  const collectesPeriod = useMemo(
+    () =>
+      collectes.filter((c) => {
+        const d = getColDate(c)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [collectes, bounds.startStr, bounds.endStr]
+  )
+  const collectesPrev = useMemo(
+    () =>
+      collectes.filter((c) => {
+        const d = getColDate(c)
+        return d >= bounds.prevStartStr && d <= bounds.prevEndStr
+      }),
+    [collectes, bounds.prevStartStr, bounds.prevEndStr]
+  )
+  const collectePeriodTot = collectesPeriod.reduce((s, c) => s + (Number(c.montant) || 0), 0)
+  const collectePrevTot = collectesPrev.reduce((s, c) => s + (Number(c.montant) || 0), 0)
+  const collecteEvolution = useMemo(
+    () => calcPercentEvolution(collectePeriodTot, collectePrevTot),
+    [collectePeriodTot, collectePrevTot]
+  )
+  const collecteSeries = useMemo(
+    () =>
+      buildDailyRevenueSeries(
+        collectesPeriod,
+        bounds,
+        getColDate,
+        (c) => Number(c.montant) || 0,
+        (c) => c.created_at
+      ),
+    [collectesPeriod, bounds]
+  )
+  const creditsSlices = useMemo(
+    () =>
+      buildCategoryDistribution(
+        credits,
+        (c) => c.statut || 'EN_COURS',
+        (c) => Number(c.solde_restant ?? c.montant_accorde ?? 0)
+      ),
+    [credits]
+  )
+  const agentRank = useMemo(() => {
+    const map = new Map<string, number>()
+    collectesPeriod.forEach((c) => {
+      const k = c.agent_nom || c.collecteur_nom || 'Agent terrain'
+      map.set(k, (map.get(k) || 0) + (Number(c.montant) || 0))
+    })
+    return Array.from(map.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([label, val]) => ({
+        label,
+        value: val,
+        formattedValue: fmt(val),
+        color: '#4f46e5',
+      }))
+  }, [collectesPeriod])
 
   return (
     <div className="space-y-6 animate-fadeIn">
@@ -159,6 +241,17 @@ export const MicrofinanceDashboardPage: React.FC = () => {
           </Link>
         </div>
       </div>
+
+      {/* Filtre de Période */}
+      <SectorPeriodFilterBar
+        preset={periodPreset}
+        onPresetChange={setPeriodPreset}
+        customStart={customStart}
+        customEnd={customEnd}
+        onCustomStartChange={setCustomStart}
+        onCustomEndChange={setCustomEnd}
+        bounds={bounds}
+      />
 
       {/* Cartes KPI Principales */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -308,6 +401,36 @@ export const MicrofinanceDashboardPage: React.FC = () => {
           🏦 Trésorerie Multi-Canaux & Recettes SFD
         </Link>
       </div>
+
+      {/* Graphiques Permanents Microfinance */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-7">
+          <RevenueEvolutionChart
+            title="Évolution des Collectes Terrain"
+            subtitle={`Période : ${bounds.label} • Épargne, tontines & remboursements`}
+            series={collecteSeries}
+            totalAmount={collectePeriodTot}
+            evolution={collecteEvolution}
+            comparisonLabel={bounds.comparisonLabel}
+            accentColor="#4f46e5"
+          />
+        </div>
+        <div className="lg:col-span-5">
+          <CategoryDonutChart
+            title="Portefeuille Crédits par Statut"
+            subtitle="Encours sains vs retards"
+            slices={creditsSlices}
+          />
+        </div>
+      </div>
+
+      <HorizontalRankBarChart
+        title="Collectes Réalisées par Agent Terrain"
+        subtitle={`Performance réelle sur ${bounds.label}`}
+        items={agentRank}
+        emptyLabel="Aucune collecte terrain enregistrée sur la période."
+        icon={<UserCheck className="w-4 h-4 text-indigo-600" />}
+      />
 
       {/* Deux Colonnes : Dernières Collectes Terrain & Alertes Conformité */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

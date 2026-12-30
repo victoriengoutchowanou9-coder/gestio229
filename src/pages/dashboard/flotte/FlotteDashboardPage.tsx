@@ -3,7 +3,22 @@
 // Vue Télématique en Direct, Indicateurs KPIs, Mini-Carte et Alertes
 // =============================================================================
 
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useState, useMemo } from 'react'
+import { extractCotonouDate } from '../../../services/hubFinancialService'
+import {
+  SectorPeriodPreset,
+  computePeriodBounds,
+  calcPercentEvolution,
+  buildDailyRevenueSeries,
+  buildCategoryDistribution,
+  getCotonouTodayStr,
+} from '../../../lib/sectorDashboardMetrics'
+import { SectorPeriodFilterBar } from '../../../components/dashboard/sector/SectorPeriodFilterBar'
+import {
+  RevenueEvolutionChart,
+  CategoryDonutChart,
+  HorizontalRankBarChart,
+} from '../../../components/dashboard/sector/SectorChartsSuite'
 import {
   Truck,
   Navigation,
@@ -50,6 +65,13 @@ export const FlotteDashboardPage: React.FC = () => {
   const [carburant, setCarburant] = useState<FlotteCarburant[]>([])
   const [documents, setDocuments] = useState<FlotteDocument[]>([])
   const [loading, setLoading] = useState<boolean>(true)
+  const [periodPreset, setPeriodPreset] = useState<SectorPeriodPreset>('month')
+  const [customStart, setCustomStart] = useState<string>(() => getCotonouTodayStr())
+  const [customEnd, setCustomEnd] = useState<string>(() => getCotonouTodayStr())
+  const bounds = useMemo(
+    () => computePeriodBounds(periodPreset, customStart, customEnd),
+    [periodPreset, customStart, customEnd]
+  )
   const [simulating, setSimulating] = useState<boolean>(false)
   const [selectedVehicule, setSelectedVehicule] = useState<FlotteVehicule | null>(null)
 
@@ -94,6 +116,66 @@ export const FlotteDashboardPage: React.FC = () => {
 
   // Dépenses carburant du mois
   const totalCarburantMois = carburant.reduce((sum, c) => sum + (c.montant_total_fcfa || 0), 0)
+
+  const getCarbDate = (c: any) => extractCotonouDate(c.date_plein || c.date_ravitaillement, c.created_at)
+  const carbPeriod = useMemo(
+    () =>
+      carburant.filter((c: any) => {
+        const d = getCarbDate(c)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [carburant, bounds.startStr, bounds.endStr]
+  )
+  const carbPrev = useMemo(
+    () =>
+      carburant.filter((c: any) => {
+        const d = getCarbDate(c)
+        return d >= bounds.prevStartStr && d <= bounds.prevEndStr
+      }),
+    [carburant, bounds.prevStartStr, bounds.prevEndStr]
+  )
+  const totalCarbPeriod = carbPeriod.reduce((sum, c) => sum + (Number(c.montant_total_fcfa) || 0), 0)
+  const totalCarbPrev = carbPrev.reduce((sum, c) => sum + (Number(c.montant_total_fcfa) || 0), 0)
+  const carbEvolution = useMemo(
+    () => calcPercentEvolution(totalCarbPeriod, totalCarbPrev),
+    [totalCarbPeriod, totalCarbPrev]
+  )
+  const carbSeries = useMemo(
+    () =>
+      buildDailyRevenueSeries(
+        carbPeriod,
+        bounds,
+        getCarbDate,
+        (c: any) => Number(c.montant_total_fcfa) || 0,
+        (c: any) => c.created_at
+      ),
+    [carbPeriod, bounds]
+  )
+  const parcSlices = useMemo(
+    () =>
+      buildCategoryDistribution(
+        vehicules,
+        (v) => getStatusLabel(v.statut) || v.statut || 'Parc',
+        () => 1
+      ),
+    [vehicules]
+  )
+  const carbByVehicule = useMemo(() => {
+    const map = new Map<string, number>()
+    carbPeriod.forEach((c: any) => {
+      const k = c.immatriculation || c.vehicule_nom || 'Véhicule'
+      map.set(k, (map.get(k) || 0) + (Number(c.montant_total_fcfa) || 0))
+    })
+    return Array.from(map.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([label, val]) => ({
+        label,
+        value: val,
+        formattedValue: `${Math.round(val).toLocaleString('fr-FR')} FCFA`,
+        color: '#0284c7',
+      }))
+  }, [carbPeriod])
 
   // Simulation en direct
   const handleSimulerMouvement = async () => {
@@ -165,6 +247,17 @@ export const FlotteDashboardPage: React.FC = () => {
         </div>
       </div>
 
+      {/* Filtre de Période */}
+      <SectorPeriodFilterBar
+        preset={periodPreset}
+        onPresetChange={setPeriodPreset}
+        customStart={customStart}
+        customEnd={customEnd}
+        onCustomStartChange={setCustomStart}
+        onCustomEndChange={setCustomEnd}
+        bounds={bounds}
+      />
+
       {/* Cartes KPI Télématiques */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 sm:gap-4">
         <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm">
@@ -233,6 +326,36 @@ export const FlotteDashboardPage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Graphiques Permanents Flotte & GPS */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-7">
+          <RevenueEvolutionChart
+            title="Évolution des Coûts Carburant Flotte"
+            subtitle={`Période : ${bounds.label}`}
+            series={carbSeries}
+            totalAmount={totalCarbPeriod}
+            evolution={carbEvolution}
+            comparisonLabel={bounds.comparisonLabel}
+            accentColor="#0284c7"
+          />
+        </div>
+        <div className="lg:col-span-5">
+          <CategoryDonutChart
+            title="Répartition Télématique du Parc"
+            subtitle="État actuel de disponibilité"
+            slices={parcSlices}
+          />
+        </div>
+      </div>
+
+      <HorizontalRankBarChart
+        title="Consommation Carburant par Véhicule"
+        subtitle={`Classement réel sur ${bounds.label}`}
+        items={carbByVehicule}
+        emptyLabel="Aucun ravitaillement carburant enregistré sur la période."
+        icon={<Fuel className="w-4 h-4 text-sky-600" />}
+      />
 
       {/* Section Principale : Carte en Direct & Détail Télématique Véhicule */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">

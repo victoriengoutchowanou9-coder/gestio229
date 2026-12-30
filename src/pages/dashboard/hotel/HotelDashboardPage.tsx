@@ -5,7 +5,27 @@
 // arrivées/départs du jour, état des chambres, CA nuitées & consommations.
 // =============================================================================
 
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useMemo } from 'react'
+import { supabase } from '../../../lib/supabase'
+import { filterItemsForSector } from '../../../lib/sectorClient'
+import { extractCotonouDate } from '../../../services/hubFinancialService'
+import {
+  SectorPeriodPreset,
+  computePeriodBounds,
+  calcPercentEvolution,
+  buildDailyRevenueSeries,
+  buildCategoryDistribution,
+  buildReceiptsVsExpensesSeries,
+  getExpenseCotonouDate,
+  getCotonouTodayStr,
+  isCancelledStatus,
+} from '../../../lib/sectorDashboardMetrics'
+import { SectorPeriodFilterBar } from '../../../components/dashboard/sector/SectorPeriodFilterBar'
+import {
+  RevenueEvolutionChart,
+  CategoryDonutChart,
+  ReceiptsExpensesHistogram,
+} from '../../../components/dashboard/sector/SectorChartsSuite'
 import { useNavigate } from 'react-router-dom'
 import {
   BedDouble, ConciergeBell, Users, Sparkles, Wrench, Coffee,
@@ -33,31 +53,50 @@ export const HotelDashboardPage: React.FC = () => {
   const cleanSector = (currentSectorSlug || sectorSlug || 'hotel').toLowerCase().trim().replace(/^sec-/, '')
 
   const [loading, setLoading] = useState<boolean>(true)
+  const [periodPreset, setPeriodPreset] = useState<SectorPeriodPreset>('month')
+  const [customStart, setCustomStart] = useState<string>(() => getCotonouTodayStr())
+  const [customEnd, setCustomEnd] = useState<string>(() => getCotonouTodayStr())
+  const bounds = useMemo(
+    () => computePeriodBounds(periodPreset, customStart, customEnd),
+    [periodPreset, customStart, customEnd]
+  )
   const [kpis, setKpis] = useState<HotelKPIs | null>(null)
   const [chambres, setChambres] = useState<HotelChambre[]>([])
   const [sejours, setSejours] = useState<HotelSejour[]>([])
   const [reservations, setReservations] = useState<HotelReservation[]>([])
+  const [expensesHotel, setExpensesHotel] = useState<any[]>([])
 
   const loadData = useCallback(async () => {
     if (!companyId) return
     setLoading(true)
     try {
-      const [chData, sejData, resData, kpiData] = await Promise.all([
+      const [chData, sejData, resData, kpiData, expRes] = await Promise.all([
         fetchHotelChambres(companyId),
         fetchHotelSejours(companyId),
         fetchHotelReservations(companyId),
         calculerIndicateursHotel(companyId),
+        supabase
+          .from('expenses')
+          .select('*')
+          .eq('company_id', companyId)
+          .order('created_at', { ascending: false })
+          .limit(400),
       ])
       setChambres(chData)
       setSejours(sejData)
       setReservations(resData)
       setKpis(kpiData)
+      setExpensesHotel(
+        filterItemsForSector(expRes.data || [], cleanSector).filter(
+          (e: any) => !isCancelledStatus(e.status || e.statut)
+        )
+      )
     } catch (err) {
       console.warn('[HotelDashboard] Erreur chargement tableau de bord:', err)
     } finally {
       setLoading(false)
     }
-  }, [companyId])
+  }, [companyId, cleanSector])
 
   useEffect(() => {
     loadData()
@@ -70,6 +109,74 @@ export const HotelDashboardPage: React.FC = () => {
   // Chambres nécessitant attention
   const chambresNettoyage = chambres.filter(c => c.statut === 'A_NETTOYER' || c.statut === 'EN_COURS_NETTOYAGE')
   const chambresMaintenance = chambres.filter(c => c.statut === 'MAINTENANCE')
+
+  const getSejDate = (s: HotelSejour) => extractCotonouDate(s.date_check_in, (s as any).created_at)
+  const sejoursPeriod = useMemo(
+    () =>
+      sejours.filter((s) => {
+        const d = getSejDate(s)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [sejours, bounds.startStr, bounds.endStr]
+  )
+  const sejoursPrev = useMemo(
+    () =>
+      sejours.filter((s) => {
+        const d = getSejDate(s)
+        return d >= bounds.prevStartStr && d <= bounds.prevEndStr
+      }),
+    [sejours, bounds.prevStartStr, bounds.prevEndStr]
+  )
+  const expensesPeriod = useMemo(
+    () =>
+      expensesHotel.filter((e) => {
+        const d = getExpenseCotonouDate(e)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [expensesHotel, bounds.startStr, bounds.endStr]
+  )
+
+  const caPeriod = sejoursPeriod.reduce((sum, s) => sum + Number(s.total_facture || 0), 0)
+  const caPrev = sejoursPrev.reduce((sum, s) => sum + Number(s.total_facture || 0), 0)
+  const caEvolution = useMemo(() => calcPercentEvolution(caPeriod, caPrev), [caPeriod, caPrev])
+  const encaissePeriod = sejoursPeriod.reduce((sum, s) => sum + Number(s.montant_paye || 0), 0)
+  const depensesPeriod = expensesPeriod.reduce((sum, e) => sum + Number(e.amount || 0), 0)
+
+  const hotelRevenueSeries = useMemo(
+    () =>
+      buildDailyRevenueSeries(
+        sejoursPeriod,
+        bounds,
+        getSejDate,
+        (s) => Number(s.total_facture || 0),
+        (s) => (s as any).created_at
+      ),
+    [sejoursPeriod, bounds]
+  )
+
+  const hotelSlices = useMemo(() => {
+    const nuitees = sejoursPeriod.reduce((sum, s) => sum + Number(s.montant_nuitees || 0), 0)
+    const services = sejoursPeriod.reduce((sum, s) => sum + Number(s.montant_services || 0), 0)
+    const synth = [
+      { cat: 'Nuitées & Hébergement', amt: nuitees },
+      { cat: 'Services & Restaurant', amt: services },
+    ].filter((x) => x.amt > 0)
+    return buildCategoryDistribution(synth, (x) => x.cat, (x) => x.amt)
+  }, [sejoursPeriod])
+
+  const hotelHistogram = useMemo(
+    () =>
+      buildReceiptsVsExpensesSeries(
+        sejoursPeriod,
+        expensesPeriod,
+        bounds,
+        getSejDate,
+        (s) => Number(s.montant_paye || 0),
+        getExpenseCotonouDate,
+        (e) => Number(e.amount || 0)
+      ),
+    [sejoursPeriod, expensesPeriod, bounds]
+  )
 
   return (
     <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto">
@@ -124,6 +231,18 @@ export const HotelDashboardPage: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* ─── FILTRE DE PÉRIODE ─── */}
+      <SectorPeriodFilterBar
+        preset={periodPreset}
+        onPresetChange={setPeriodPreset}
+        customStart={customStart}
+        customEnd={customEnd}
+        onCustomStartChange={setCustomStart}
+        onCustomEndChange={setCustomEnd}
+        bounds={bounds}
+        tone="dark"
+      />
 
       {/* ─── INDICATEURS CLÉS (KPIS HÔTELIERS) ─── */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -214,6 +333,39 @@ export const HotelDashboardPage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* ─── GRAPHIQUES PERMANENTS HÔTELLERIE ─── */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-7">
+          <RevenueEvolutionChart
+            title="Évolution du Chiffre d'Affaires Hôtel"
+            subtitle={`Période : ${bounds.label} • Nuitées et services séjours`}
+            series={hotelRevenueSeries}
+            totalAmount={caPeriod}
+            evolution={caEvolution}
+            comparisonLabel={bounds.comparisonLabel}
+            accentColor="#818cf8"
+            dark
+          />
+        </div>
+        <div className="lg:col-span-5">
+          <CategoryDonutChart
+            title="Répartition Nuitées vs Services"
+            subtitle="Contribution par source de revenu"
+            slices={hotelSlices}
+            dark
+          />
+        </div>
+      </div>
+
+      <ReceiptsExpensesHistogram
+        title="Encaissements Hôtel vs Dépenses"
+        subtitle={`Comparaison sur ${bounds.label}`}
+        buckets={hotelHistogram}
+        totalRecettes={encaissePeriod}
+        totalDepenses={depensesPeriod}
+        dark
+      />
 
       {/* ─── VUE DU PARC DES CHAMBRES & SÉJOURS EN COURS ─── */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

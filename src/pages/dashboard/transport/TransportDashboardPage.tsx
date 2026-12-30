@@ -1,4 +1,19 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useMemo } from 'react'
+import { extractCotonouDate } from '../../../services/hubFinancialService'
+import {
+  SectorPeriodPreset,
+  computePeriodBounds,
+  calcPercentEvolution,
+  buildDailyRevenueSeries,
+  buildCategoryDistribution,
+  getCotonouTodayStr,
+} from '../../../lib/sectorDashboardMetrics'
+import { SectorPeriodFilterBar } from '../../../components/dashboard/sector/SectorPeriodFilterBar'
+import {
+  RevenueEvolutionChart,
+  CategoryDonutChart,
+  HorizontalRankBarChart,
+} from '../../../components/dashboard/sector/SectorChartsSuite'
 import {
   Bus,
   Ticket,
@@ -32,8 +47,17 @@ export const TransportDashboardPage: React.FC = () => {
   const tenant = company
   const prefix = sectorSlug ? `/app/${sectorSlug}` : '/dashboard'
 
+  const [periodPreset, setPeriodPreset] = useState<SectorPeriodPreset>('month')
+  const [customStart, setCustomStart] = useState<string>(() => getCotonouTodayStr())
+  const [customEnd, setCustomEnd] = useState<string>(() => getCotonouTodayStr())
+  const bounds = useMemo(
+    () => computePeriodBounds(periodPreset, customStart, customEnd),
+    [periodPreset, customStart, customEnd]
+  )
   const [kpis, setKpis] = useState<TransportKPIs | null>(null)
   const [departsDuJour, setDepartsDuJour] = useState<TransportDepart[]>([])
+  const [allTickets, setAllTickets] = useState<TransportTicket[]>([])
+  const [allColis, setAllColis] = useState<TransportColis[]>([])
   const [derniersTickets, setDerniersTickets] = useState<TransportTicket[]>([])
   const [derniersColis, setDerniersColis] = useState<TransportColis[]>([])
   const [loading, setLoading] = useState(true)
@@ -45,15 +69,17 @@ export const TransportDashboardPage: React.FC = () => {
       setKpis(stats)
 
       const allDeparts = await transportService.fetchTransportDeparts(companyId)
-      const todayStr = new Date().toISOString().slice(0, 10)
+      const todayStr = getCotonouTodayStr()
       const todays = allDeparts.filter(d => d.date_depart === todayStr).slice(0, 6)
       setDepartsDuJour(todays)
 
-      const allTickets = await transportService.fetchTransportTickets(companyId)
-      setDerniersTickets(allTickets.slice(0, 5))
+      const tickets = await transportService.fetchTransportTickets(companyId)
+      setAllTickets(tickets)
+      setDerniersTickets(tickets.slice(0, 5))
 
-      const allColis = await transportService.fetchTransportColis(companyId)
-      setDerniersColis(allColis.slice(0, 5))
+      const colis = await transportService.fetchTransportColis(companyId)
+      setAllColis(colis)
+      setDerniersColis(colis.slice(0, 5))
     } catch (e) {
       console.error('[TransportDashboard] Erreur chargement:', e)
     } finally {
@@ -64,6 +90,79 @@ export const TransportDashboardPage: React.FC = () => {
   useEffect(() => {
     loadData()
   }, [companyId])
+
+  const transportOperations = useMemo(() => {
+    const out: Array<{ date: string; amount: number; category: string; ligne: string; created_at?: string }> = []
+    allTickets.forEach((t: any) => {
+      const amt = Number(t.montant_paye ?? t.prix_ticket ?? t.tarif ?? 0)
+      out.push({
+        date: extractCotonouDate(t.date_vente || t.date_depart, t.created_at),
+        amount: amt,
+        category: 'Billetterie Passagers',
+        ligne: t.ligne_nom || 'Ligne Standard',
+        created_at: t.created_at,
+      })
+    })
+    allColis.forEach((c: any) => {
+      const amt = Number(c.tarif_expedition ?? c.montant_paye ?? c.prix ?? 0)
+      out.push({
+        date: extractCotonouDate(c.date_expedition, c.created_at),
+        amount: amt,
+        category: 'Fret & Colis',
+        ligne: c.ligne_nom || c.ville_destination || 'Fret Colis',
+        created_at: c.created_at,
+      })
+    })
+    return out
+  }, [allTickets, allColis])
+
+  const opsPeriod = useMemo(
+    () => transportOperations.filter((o) => o.date >= bounds.startStr && o.date <= bounds.endStr),
+    [transportOperations, bounds.startStr, bounds.endStr]
+  )
+  const opsPrev = useMemo(
+    () =>
+      transportOperations.filter(
+        (o) => o.date >= bounds.prevStartStr && o.date <= bounds.prevEndStr
+      ),
+    [transportOperations, bounds.prevStartStr, bounds.prevEndStr]
+  )
+  const recettesPeriod = opsPeriod.reduce((s, o) => s + o.amount, 0)
+  const recettesPrev = opsPrev.reduce((s, o) => s + o.amount, 0)
+  const transportEvolution = useMemo(
+    () => calcPercentEvolution(recettesPeriod, recettesPrev),
+    [recettesPeriod, recettesPrev]
+  )
+  const transportSeries = useMemo(
+    () =>
+      buildDailyRevenueSeries(
+        opsPeriod,
+        bounds,
+        (o) => o.date,
+        (o) => o.amount,
+        (o) => o.created_at
+      ),
+    [opsPeriod, bounds]
+  )
+  const transportSlices = useMemo(
+    () => buildCategoryDistribution(opsPeriod, (o) => o.category, (o) => o.amount),
+    [opsPeriod]
+  )
+  const ligneRank = useMemo(() => {
+    const map = new Map<string, number>()
+    opsPeriod.forEach((o) => {
+      map.set(o.ligne, (map.get(o.ligne) || 0) + o.amount)
+    })
+    return Array.from(map.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([label, val]) => ({
+        label,
+        value: val,
+        formattedValue: `${Math.round(val).toLocaleString('fr-FR')} FCFA`,
+        color: '#2563eb',
+      }))
+  }, [opsPeriod])
 
   return (
     <div className="space-y-6 p-4 sm:p-6 lg:p-8 bg-slate-950 text-slate-100 min-h-screen">
@@ -110,6 +209,18 @@ export const TransportDashboardPage: React.FC = () => {
           </Link>
         </div>
       </div>
+
+      {/* ── Filtre de Période ── */}
+      <SectorPeriodFilterBar
+        preset={periodPreset}
+        onPresetChange={setPeriodPreset}
+        customStart={customStart}
+        customEnd={customEnd}
+        onCustomStartChange={setCustomStart}
+        onCustomEndChange={setCustomEnd}
+        bounds={bounds}
+        tone="dark"
+      />
 
       {/* ── 4 Cartes KPIs Principales ── */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -180,6 +291,39 @@ export const TransportDashboardPage: React.FC = () => {
         </div>
       </div>
 
+      {/* ── Graphiques Permanents Transport & Logistique ── */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-7">
+          <RevenueEvolutionChart
+            title="Évolution des Recettes Transport & Fret"
+            subtitle={`Période : ${bounds.label}`}
+            series={transportSeries}
+            totalAmount={recettesPeriod}
+            evolution={transportEvolution}
+            comparisonLabel={bounds.comparisonLabel}
+            accentColor="#3b82f6"
+            dark
+          />
+        </div>
+        <div className="lg:col-span-5">
+          <CategoryDonutChart
+            title="Répartition Billetterie vs Colis"
+            subtitle="Contribution de chaque activité"
+            slices={transportSlices}
+            dark
+          />
+        </div>
+      </div>
+
+      <HorizontalRankBarChart
+        title="Recettes par Ligne / Destination"
+        subtitle={`Classement réel sur ${bounds.label}`}
+        items={ligneRank}
+        emptyLabel="Aucune vente de ticket ou colis sur cette période."
+        icon={<Bus className="w-4 h-4 text-blue-400" />}
+        dark
+      />
+
       {/* ── Section centrale : Départs du jour & Billetterie récente ── */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Départs & Rotations du jour */}
@@ -202,7 +346,80 @@ export const TransportDashboardPage: React.FC = () => {
             ) : (
               departsDuJour.map(dep => {
                 const fillPercent = Math.round((dep.places_vendues / Math.max(1, dep.capacite_totale)) * 100)
-                return (
+                const transportOperations = useMemo(() => {
+    const out: Array<{ date: string; amount: number; category: string; ligne: string; created_at?: string }> = []
+    allTickets.forEach((t: any) => {
+      const amt = Number(t.montant_paye ?? t.prix_ticket ?? t.tarif ?? 0)
+      out.push({
+        date: extractCotonouDate(t.date_vente || t.date_depart, t.created_at),
+        amount: amt,
+        category: 'Billetterie Passagers',
+        ligne: t.ligne_nom || 'Ligne Standard',
+        created_at: t.created_at,
+      })
+    })
+    allColis.forEach((c: any) => {
+      const amt = Number(c.tarif_expedition ?? c.montant_paye ?? c.prix ?? 0)
+      out.push({
+        date: extractCotonouDate(c.date_expedition, c.created_at),
+        amount: amt,
+        category: 'Fret & Colis',
+        ligne: c.ligne_nom || c.ville_destination || 'Fret Colis',
+        created_at: c.created_at,
+      })
+    })
+    return out
+  }, [allTickets, allColis])
+
+  const opsPeriod = useMemo(
+    () => transportOperations.filter((o) => o.date >= bounds.startStr && o.date <= bounds.endStr),
+    [transportOperations, bounds.startStr, bounds.endStr]
+  )
+  const opsPrev = useMemo(
+    () =>
+      transportOperations.filter(
+        (o) => o.date >= bounds.prevStartStr && o.date <= bounds.prevEndStr
+      ),
+    [transportOperations, bounds.prevStartStr, bounds.prevEndStr]
+  )
+  const recettesPeriod = opsPeriod.reduce((s, o) => s + o.amount, 0)
+  const recettesPrev = opsPrev.reduce((s, o) => s + o.amount, 0)
+  const transportEvolution = useMemo(
+    () => calcPercentEvolution(recettesPeriod, recettesPrev),
+    [recettesPeriod, recettesPrev]
+  )
+  const transportSeries = useMemo(
+    () =>
+      buildDailyRevenueSeries(
+        opsPeriod,
+        bounds,
+        (o) => o.date,
+        (o) => o.amount,
+        (o) => o.created_at
+      ),
+    [opsPeriod, bounds]
+  )
+  const transportSlices = useMemo(
+    () => buildCategoryDistribution(opsPeriod, (o) => o.category, (o) => o.amount),
+    [opsPeriod]
+  )
+  const ligneRank = useMemo(() => {
+    const map = new Map<string, number>()
+    opsPeriod.forEach((o) => {
+      map.set(o.ligne, (map.get(o.ligne) || 0) + o.amount)
+    })
+    return Array.from(map.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([label, val]) => ({
+        label,
+        value: val,
+        formattedValue: `${Math.round(val).toLocaleString('fr-FR')} FCFA`,
+        color: '#2563eb',
+      }))
+  }, [opsPeriod])
+
+  return (
                   <div key={dep.id} className="p-4 rounded-xl bg-slate-950/60 border border-slate-800/80 hover:border-slate-700 transition flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="space-y-1">
                       <div className="flex items-center gap-2">

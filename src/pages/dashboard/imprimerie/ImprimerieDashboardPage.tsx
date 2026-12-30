@@ -1,19 +1,52 @@
 // =============================================================================
 // GESTIO 229 SaaS — Tableau de Bord Spécifique Imprimerie & Sérigraphie
-// Centre d'Impression Simplifié / Classique — KPI Métiers, Pipeline & Alertes
+// Centre d'Impression Simplifié / Classique — KPI Métiers, Pipeline & Graphiques BI
+// STRICT : Aucune marge affichée sur le tableau de bord
 // =============================================================================
 
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
-  Printer, TrendingUp, AlertTriangle, Clock, CheckCircle2,
-  FileText, ShoppingBag, Layers, RefreshCw, Plus, ArrowRight,
-  ShieldCheck, DollarSign, Wallet, Users, AlertOctagon, Sparkles, Sliders
+  Printer,
+  AlertTriangle,
+  ShoppingBag,
+  Layers,
+  RefreshCw,
+  Plus,
+  ArrowRight,
+  Sliders,
+  BarChart3,
 } from 'lucide-react'
 import { useTenant } from '../../../hooks/useTenant'
 import { useAuthStore } from '../../../store/authStore'
-import { imprimerieService, ImprimerieConfig, CommandeImprimerie, DevisImprimerie, MatierePremiere } from '../../../services/imprimerieService'
+import {
+  imprimerieService,
+  ImprimerieConfig,
+  CommandeImprimerie,
+  DevisImprimerie,
+  MatierePremiere,
+} from '../../../services/imprimerieService'
 import { supabase } from '../../../lib/supabase'
+import { filterItemsForSector } from '../../../lib/sectorClient'
+import { extractCotonouDate } from '../../../services/hubFinancialService'
+import {
+  SectorPeriodPreset,
+  computePeriodBounds,
+  calcPercentEvolution,
+  buildDailyRevenueSeries,
+  buildCategoryDistribution,
+  buildReceiptsVsExpensesSeries,
+  getExpenseCotonouDate,
+  getCotonouTodayStr,
+  isCancelledStatus,
+} from '../../../lib/sectorDashboardMetrics'
+import { SectorPeriodFilterBar } from '../../../components/dashboard/sector/SectorPeriodFilterBar'
+import {
+  RevenueEvolutionChart,
+  CategoryDonutChart,
+  ReceiptsExpensesHistogram,
+  EvolutionPill,
+} from '../../../components/dashboard/sector/SectorChartsSuite'
 
 export const ImprimerieDashboardPage: React.FC = () => {
   const navigate = useNavigate()
@@ -21,43 +54,50 @@ export const ImprimerieDashboardPage: React.FC = () => {
   const { company } = useAuthStore()
 
   const [loading, setLoading] = useState(true)
+  const [periodPreset, setPeriodPreset] = useState<SectorPeriodPreset>('month')
+  const [customStart, setCustomStart] = useState<string>(() => getCotonouTodayStr())
+  const [customEnd, setCustomEnd] = useState<string>(() => getCotonouTodayStr())
+  const bounds = useMemo(
+    () => computePeriodBounds(periodPreset, customStart, customEnd),
+    [periodPreset, customStart, customEnd]
+  )
+
   const [config, setConfig] = useState<ImprimerieConfig | null>(null)
   const [commandes, setCommandes] = useState<CommandeImprimerie[]>([])
   const [devis, setDevis] = useState<DevisImprimerie[]>([])
   const [matieres, setMatieres] = useState<MatierePremiere[]>([])
-  const [depensesMois, setDepensesMois] = useState<number>(0)
+  const [allExpenses, setAllExpenses] = useState<any[]>([])
+  const [prestationsVariables, setPrestationsVariables] = useState<any[]>([])
 
   const activeSector = sectorSlug || 'imprimerie'
-
-  const [prestationsVariables, setPrestationsVariables] = useState<any[]>([])
 
   const loadData = useCallback(async () => {
     if (!companyId) return
     setLoading(true)
     try {
-      const [cfg, cmds, devs, mats, pVars] = await Promise.all([
+      const [cfg, cmds, devs, mats, pVars, expRes] = await Promise.all([
         imprimerieService.getConfig(companyId, activeSector),
         imprimerieService.getCommandes(companyId, activeSector),
         imprimerieService.getDevis(companyId, activeSector),
         imprimerieService.getMatieres(companyId, activeSector),
         imprimerieService.getPrestationsVariables(companyId, activeSector),
+        supabase
+          .from('expenses')
+          .select('*')
+          .eq('company_id', companyId)
+          .order('created_at', { ascending: false })
+          .limit(400),
       ])
       setConfig(cfg)
-      setCommandes(cmds)
-      setDevis(devs)
-      setMatieres(mats)
+      setCommandes(cmds || [])
+      setDevis(devs || [])
+      setMatieres(mats || [])
       setPrestationsVariables(pVars || [])
-
-      // Récupérer les dépenses du mois
-      const startOfMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString()
-      const { data: exp } = await supabase
-        .from('expenses')
-        .select('amount')
-        .eq('company_id', companyId)
-        .gte('created_at', startOfMonth)
-
-      const totalExp = (exp || []).reduce((acc: number, curr: any) => acc + Number(curr.amount || 0), 0)
-      setDepensesMois(totalExp)
+      setAllExpenses(
+        filterItemsForSector(expRes.data || [], activeSector).filter(
+          (e: any) => !isCancelledStatus(e.status || e.statut)
+        )
+      )
     } catch (err) {
       console.error('Erreur chargement dashboard imprimerie:', err)
     } finally {
@@ -74,72 +114,195 @@ export const ImprimerieDashboardPage: React.FC = () => {
     const newMode = config.mode_gestion === 'classique' ? 'simplifie' : 'classique'
     setConfig((prev) => (prev ? { ...prev, mode_gestion: newMode } : null))
     try {
-      await imprimerieService.saveConfig({
-        ...config,
-        mode_gestion: newMode,
-      })
+      await imprimerieService.saveConfig({ ...config, mode_gestion: newMode })
     } catch (e) {
       console.warn('Notice: Mode gestion basculé avec succès localement:', e)
     }
   }
 
-  // Calcul des KPI métiers
-  const todayStr = new Date().toISOString().split('T')[0]
-  const currentMonth = new Date().getMonth()
-  const currentYear = new Date().getFullYear()
+  const todayStr = getCotonouTodayStr()
+  const getCmdDate = (c: CommandeImprimerie) =>
+    extractCotonouDate(c.date_commande, (c as any).created_at)
 
-  const cmdsAujourdhui = commandes.filter((c) => c.date_commande === todayStr)
-  const caJour = cmdsAujourdhui.reduce((acc, c) => acc + Number(c.total_ttc || 0), 0)
-
-  const cmdsMois = commandes.filter((c) => {
-    const d = new Date(c.date_commande)
-    return d.getMonth() === currentMonth && d.getFullYear() === currentYear
-  })
-  // Prestations à coût variable validées du mois (RÈGLE D'OR : s'ajoute à la marge de la période)
-  const pVarsValideesMois = prestationsVariables.filter((pv) => {
-    const isValidee = ['validee_graphiste', 'transmise_caisse', 'partiellement_encaissee', 'encaissee'].includes(pv.statut)
-    if (!isValidee) return false
-    const d = new Date(pv.date_validation || pv.created_at)
-    return d.getMonth() === currentMonth && d.getFullYear() === currentYear
-  })
-  const margePVarsMois = pVarsValideesMois.reduce((acc, pv) => acc + Number(pv.marge_brute || 0), 0)
-  const caPVarsMois = pVarsValideesMois.reduce((acc, pv) => acc + Number(pv.prix_vente || 0), 0)
-  const encaissementsPVarsMois = pVarsValideesMois.reduce((acc, pv) => acc + Number(pv.montant_encaisse || 0), 0)
-
-  const caMois = cmdsMois.reduce((acc, c) => acc + Number(c.total_ttc || 0), 0) + caPVarsMois
-  const encaissementsMois = cmdsMois.reduce((acc, c) => acc + Number(c.montant_paye || 0), 0) + encaissementsPVarsMois
-  const creancesTotal = commandes.reduce((acc, c) => acc + Number(c.solde_restant || 0), 0) +
-    pVarsValideesMois.reduce((acc, pv) => acc + Number(pv.solde_restant || 0), 0)
-  const coutMatieresMois = cmdsMois.reduce((acc, c) => acc + Number(c.cout_matieres_reel || c.cout_matieres_prevu || 0), 0)
-  const coutRevientMois = cmdsMois.reduce((acc, c) => acc + Number(c.cout_revient_total || 0), 0) +
-    pVarsValideesMois.reduce((acc, pv) => acc + Number(pv.cout_realisation || 0), 0)
-  const margeBruteMois = (cmdsMois.reduce((acc, c) => acc + Number(c.total_ttc || 0), 0) - cmdsMois.reduce((acc, c) => acc + Number(c.cout_revient_total || 0), 0)) + margePVarsMois
-  const tauxMargeMois = caMois > 0 ? (margeBruteMois / caMois) * 100 : 0
-
-  // Statuts Devis & Commandes
-  const devisEnAttente = devis.filter((d) => d.statut === 'brouillon' || d.statut === 'envoye')
-  const devisExpires = devis.filter((d) => d.statut !== 'transforme' && d.date_validite && d.date_validite < todayStr)
-
-  const cmdsEnProduction = commandes.filter(
-    (c) => ['a_concevoir', 'maquette_attente', 'maquette_validee', 'en_production', 'en_impression', 'en_finition'].includes(c.statut)
+  const validCommandes = useMemo(
+    () => commandes.filter((c) => !isCancelledStatus(c.statut)),
+    [commandes]
   )
-  const cmdsTerminees = commandes.filter((c) => c.statut === 'termine' || c.statut === 'livre')
 
-  // Pipeline Production
+  const cmdsPeriod = useMemo(
+    () =>
+      validCommandes.filter((c) => {
+        const d = getCmdDate(c)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [validCommandes, bounds.startStr, bounds.endStr]
+  )
+
+  const cmdsPrevPeriod = useMemo(
+    () =>
+      validCommandes.filter((c) => {
+        const d = getCmdDate(c)
+        return d >= bounds.prevStartStr && d <= bounds.prevEndStr
+      }),
+    [validCommandes, bounds.prevStartStr, bounds.prevEndStr]
+  )
+
+  const pVarsValidees = useMemo(
+    () =>
+      prestationsVariables.filter((pv) =>
+        ['validee_graphiste', 'transmise_caisse', 'partiellement_encaissee', 'encaissee'].includes(
+          pv.statut
+        )
+      ),
+    [prestationsVariables]
+  )
+
+  const pVarsPeriod = useMemo(
+    () =>
+      pVarsValidees.filter((pv) => {
+        const d = extractCotonouDate(pv.date_validation, pv.created_at)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [pVarsValidees, bounds.startStr, bounds.endStr]
+  )
+
+  const pVarsPrevPeriod = useMemo(
+    () =>
+      pVarsValidees.filter((pv) => {
+        const d = extractCotonouDate(pv.date_validation, pv.created_at)
+        return d >= bounds.prevStartStr && d <= bounds.prevEndStr
+      }),
+    [pVarsValidees, bounds.prevStartStr, bounds.prevEndStr]
+  )
+
+  const expensesPeriod = useMemo(
+    () =>
+      allExpenses.filter((e) => {
+        const d = getExpenseCotonouDate(e)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [allExpenses, bounds.startStr, bounds.endStr]
+  )
+
+  const caPeriod =
+    cmdsPeriod.reduce((acc, c) => acc + Number(c.total_ttc || 0), 0) +
+    pVarsPeriod.reduce((acc, pv) => acc + Number(pv.prix_vente || 0), 0)
+
+  const caPrevPeriod =
+    cmdsPrevPeriod.reduce((acc, c) => acc + Number(c.total_ttc || 0), 0) +
+    pVarsPrevPeriod.reduce((acc, pv) => acc + Number(pv.prix_vente || 0), 0)
+
+  const caEvolution = useMemo(
+    () => calcPercentEvolution(caPeriod, caPrevPeriod),
+    [caPeriod, caPrevPeriod]
+  )
+
+  const encaissementsPeriod =
+    cmdsPeriod.reduce((acc, c) => acc + Number(c.montant_paye || 0), 0) +
+    pVarsPeriod.reduce((acc, pv) => acc + Number(pv.montant_encaisse || 0), 0)
+
+  const creancesTotal =
+    commandes.reduce((acc, c) => acc + Number(c.solde_restant || 0), 0) +
+    pVarsValidees.reduce((acc, pv) => acc + Number(pv.solde_restant || 0), 0)
+
+  const coutMatieresPeriod = cmdsPeriod.reduce(
+    (acc, c) => acc + Number(c.cout_matieres_reel || c.cout_matieres_prevu || 0),
+    0
+  )
+
+  const depensesPeriod = expensesPeriod.reduce((acc, e) => acc + Number(e.amount || 0), 0)
+
+  // Courbe CA quotidienne (commandes + prestations variables validées)
+  const revenueItems = useMemo(() => {
+    const out: Array<{ date: string; amount: number; created_at?: string; category: string }> = []
+    cmdsPeriod.forEach((c) => {
+      out.push({
+        date: getCmdDate(c),
+        amount: Number(c.total_ttc || 0),
+        created_at: (c as any).created_at,
+        category: (c as any).categorie || (c as any).type_prestation || 'Impression & Travaux',
+      })
+    })
+    pVarsPeriod.forEach((pv) => {
+      out.push({
+        date: extractCotonouDate(pv.date_validation, pv.created_at),
+        amount: Number(pv.prix_vente || 0),
+        created_at: pv.created_at,
+        category: pv.categorie || 'Prestations Variables',
+      })
+    })
+    return out
+  }, [cmdsPeriod, pVarsPeriod])
+
+  const revenueSeries = useMemo(
+    () =>
+      buildDailyRevenueSeries(
+        revenueItems,
+        bounds,
+        (x) => x.date,
+        (x) => x.amount,
+        (x) => x.created_at
+      ),
+    [revenueItems, bounds]
+  )
+
+  const categorySlices = useMemo(
+    () => buildCategoryDistribution(revenueItems, (x) => x.category, (x) => x.amount),
+    [revenueItems]
+  )
+
+  const receiptItems = useMemo(() => {
+    const out: Array<{ date: string; amount: number }> = []
+    cmdsPeriod.forEach((c) => {
+      const m = Number(c.montant_paye || 0)
+      if (m > 0) out.push({ date: getCmdDate(c), amount: m })
+    })
+    pVarsPeriod.forEach((pv) => {
+      const m = Number(pv.montant_encaisse || 0)
+      if (m > 0) out.push({ date: extractCotonouDate(pv.date_validation, pv.created_at), amount: m })
+    })
+    return out
+  }, [cmdsPeriod, pVarsPeriod])
+
+  const receiptsVsExpensesSeries = useMemo(
+    () =>
+      buildReceiptsVsExpensesSeries(
+        receiptItems,
+        expensesPeriod,
+        bounds,
+        (r) => r.date,
+        (r) => r.amount,
+        getExpenseCotonouDate,
+        (e) => Number(e.amount || 0)
+      ),
+    [receiptItems, expensesPeriod, bounds]
+  )
+
+  // Pipeline Production & Alertes
+  const devisExpires = devis.filter(
+    (d) => d.statut !== 'transforme' && d.date_validite && d.date_validite < todayStr
+  )
   const aConcevoir = commandes.filter((c) => c.statut === 'a_concevoir').length
   const aValider = commandes.filter((c) => c.statut === 'maquette_attente').length
   const enProduction = commandes.filter((c) => c.statut === 'en_production').length
   const enImpression = commandes.filter((c) => c.statut === 'en_impression').length
   const enFinition = commandes.filter((c) => c.statut === 'en_finition').length
-  const enAttentePaiement = commandes.filter((c) => c.solde_restant > 0 && ['termine', 'livre'].includes(c.statut)).length
+  const enAttentePaiement = commandes.filter(
+    (c) => c.solde_restant > 0 && ['termine', 'livre'].includes(c.statut)
+  ).length
   const termines = commandes.filter((c) => c.statut === 'termine').length
   const livres = commandes.filter((c) => c.statut === 'livre').length
 
-  // Alertes
-  const matieresStockFaible = matieres.filter((m) => Number(m.stock_actuel) <= Number(m.stock_minimum))
-  const cmdsUrgentes = commandes.filter((c) => c.priorite !== 'normale' && c.statut !== 'livre' && c.statut !== 'annule')
+  const matieresStockFaible = matieres.filter(
+    (m) => Number(m.stock_actuel) <= Number(m.stock_minimum)
+  )
+  const cmdsUrgentes = commandes.filter(
+    (c) => c.priorite !== 'normale' && c.statut !== 'livre' && c.statut !== 'annule'
+  )
   const cmdsTermineesNonLivrees = commandes.filter((c) => c.statut === 'termine')
-  const cmdsLivreesNonSoldees = commandes.filter((c) => c.statut === 'livre' && c.solde_restant > 0)
+  const cmdsLivreesNonSoldees = commandes.filter(
+    (c) => c.statut === 'livre' && c.solde_restant > 0
+  )
 
   const isSimplifie = config?.mode_gestion === 'simplifie'
   const prefix = `/app/${activeSector}`
@@ -148,30 +311,27 @@ export const ImprimerieDashboardPage: React.FC = () => {
     <div className="space-y-6 pb-12 animate-fadeIn">
       {/* ── Entête & Sélecteur de Mode ── */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-5 rounded-3xl border border-slate-200 shadow-xs">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <div className="p-2.5 bg-pink-100 text-pink-700 rounded-2xl">
-              <Printer className="w-6 h-6" />
-            </div>
-            <div>
-              <h1 className="text-xl md:text-2xl font-black text-slate-900 flex items-center gap-2">
-                Centre d'Impression & Sérigraphie
-                <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-pink-50 text-pink-700 border border-pink-200">
-                  {isSimplifie ? 'Mode Simplifié' : 'Mode Classique Pro'}
-                </span>
-              </h1>
-              <p className="text-xs text-slate-500">
-                {company?.name || 'GESTIO 229'} — Suivi complet de la conception, tirage, matières & rentabilité
-              </p>
-            </div>
+        <div className="flex items-center gap-2.5">
+          <div className="p-2.5 bg-pink-100 text-pink-700 rounded-2xl">
+            <Printer className="w-6 h-6" />
+          </div>
+          <div>
+            <h1 className="text-xl md:text-2xl font-black text-slate-900 flex items-center gap-2">
+              Centre d'Impression & Sérigraphie
+              <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-pink-50 text-pink-700 border border-pink-200">
+                {isSimplifie ? 'Mode Simplifié' : 'Mode Classique Pro'}
+              </span>
+            </h1>
+            <p className="text-xs text-slate-500">
+              {company?.name || 'GESTIO 229'} — Suivi complet de la conception, tirage, stocks matières et encaissements
+            </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             onClick={toggleMode}
-            className="flex items-center gap-2 px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-xs transition"
-            title="Basculer entre le mode simplifié et classique"
+            className="flex items-center gap-2 px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-xs transition cursor-pointer"
           >
             <Sliders className="w-4 h-4 text-slate-600" />
             Mode : <span className="text-pink-600 uppercase font-black">{config?.mode_gestion || 'classique'}</span>
@@ -179,7 +339,7 @@ export const ImprimerieDashboardPage: React.FC = () => {
 
           <button
             onClick={loadData}
-            className="p-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl transition"
+            className="p-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl transition cursor-pointer"
             title="Rafraîchir les données"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-pink-600' : ''}`} />
@@ -187,7 +347,7 @@ export const ImprimerieDashboardPage: React.FC = () => {
 
           <button
             onClick={() => navigate(`${prefix}/devis`)}
-            className="flex items-center gap-2 px-4 py-2 bg-pink-600 hover:bg-pink-700 text-white font-bold rounded-xl text-xs shadow-sm transition"
+            className="flex items-center gap-2 px-4 py-2 bg-pink-600 hover:bg-pink-700 text-white font-bold rounded-xl text-xs shadow-sm transition cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             {isSimplifie ? 'Vente Rapide / Devis' : 'Nouveau Devis / Commande'}
@@ -195,58 +355,110 @@ export const ImprimerieDashboardPage: React.FC = () => {
         </div>
       </div>
 
-      {/* ── Chiffres Clés (KPI) ── */}
-      <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-3">
-        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs">
-          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">CA du Jour</p>
-          <p className="text-lg font-black text-slate-900 mt-1">{caJour.toLocaleString('fr-FR')} F</p>
-          <p className="text-[10px] text-slate-400 mt-0.5">{cmdsAujourdhui.length} commande(s)</p>
+      {/* ── Filtre de Période ── */}
+      <SectorPeriodFilterBar
+        preset={periodPreset}
+        onPresetChange={setPeriodPreset}
+        customStart={customStart}
+        customEnd={customEnd}
+        onCustomStartChange={setCustomStart}
+        onCustomEndChange={setCustomEnd}
+        bounds={bounds}
+      />
+
+      {/* ── Chiffres Clés (KPI — Sans aucune marge) ── */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-1.5">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+            CA ({bounds.label})
+          </p>
+          <p className="text-xl font-black text-emerald-700 font-mono">
+            {caPeriod.toLocaleString('fr-FR')} F
+          </p>
+          <EvolutionPill evolution={caEvolution} comparisonLabel={bounds.comparisonLabel} />
         </div>
 
-        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs">
-          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">CA du Mois</p>
-          <p className="text-lg font-black text-emerald-700 mt-1">{caMois.toLocaleString('fr-FR')} F</p>
-          <p className="text-[10px] text-emerald-600 mt-0.5">{cmdsMois.length} commande(s)</p>
-        </div>
-
-        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs">
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
           <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Encaissements</p>
-          <p className="text-lg font-black text-blue-700 mt-1">{encaissementsMois.toLocaleString('fr-FR')} F</p>
-          <p className="text-[10px] text-blue-600 mt-0.5">En caisse / banques</p>
+          <p className="text-xl font-black text-blue-700 font-mono mt-1">
+            {encaissementsPeriod.toLocaleString('fr-FR')} F
+          </p>
+          <p className="text-[10px] text-blue-600 mt-0.5">Reçu en caisse / banque</p>
         </div>
 
-        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs">
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
           <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Créances Clients</p>
-          <p className="text-lg font-black text-amber-600 mt-1">{creancesTotal.toLocaleString('fr-FR')} F</p>
+          <p className="text-xl font-black text-amber-600 font-mono mt-1">
+            {creancesTotal.toLocaleString('fr-FR')} F
+          </p>
           <p className="text-[10px] text-amber-600 mt-0.5">Soldes non réglés</p>
         </div>
 
-        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs">
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
           <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Coût Matières</p>
-          <p className="text-lg font-black text-rose-600 mt-1">{coutMatieresMois.toLocaleString('fr-FR')} F</p>
-          <p className="text-[10px] text-rose-500 mt-0.5">Consommation réelle</p>
-        </div>
-
-        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs">
-          <p className={`text-lg font-black mt-1 ${margeBruteMois >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
-            {margeBruteMois.toLocaleString('fr-FR')} F
+          <p className="text-xl font-black text-rose-600 font-mono mt-1">
+            {coutMatieresPeriod.toLocaleString('fr-FR')} F
           </p>
-          <p className="text-[10px] text-slate-400 mt-0.5">Taux : {tauxMargeMois.toFixed(1)}%</p>
+          <p className="text-[10px] text-rose-500 mt-0.5">Consommation enregistrée</p>
         </div>
 
-        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs">
-          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Dépenses Exploitation</p>
-          <p className="text-lg font-black text-slate-700 mt-1">{depensesMois.toLocaleString('fr-FR')} F</p>
-          <p className="text-[10px] text-slate-400 mt-0.5">Ce mois-ci</p>
+        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+            Dépenses Exploitation
+          </p>
+          <p className="text-xl font-black text-slate-700 font-mono mt-1">
+            {depensesPeriod.toLocaleString('fr-FR')} F
+          </p>
+          <p className="text-[10px] text-slate-400 mt-0.5">{bounds.label}</p>
         </div>
       </div>
 
+      {/* ── Graphiques Permanents Imprimerie ── */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-7">
+          <RevenueEvolutionChart
+            title="Évolution du Chiffre d'Affaires Imprimerie"
+            subtitle={`Période : ${bounds.label} • Commandes et prestations validées`}
+            series={revenueSeries}
+            totalAmount={caPeriod}
+            evolution={caEvolution}
+            comparisonLabel={bounds.comparisonLabel}
+            accentColor="#db2777"
+          />
+        </div>
+        <div className="lg:col-span-5">
+          <CategoryDonutChart
+            title="Répartition par Type de Prestation"
+            subtitle="Ventilation des ventes sur la période"
+            slices={categorySlices}
+          />
+        </div>
+      </div>
+
+      <ReceiptsExpensesHistogram
+        title="Recettes Encaissées vs Dépenses Imprimerie"
+        subtitle={`Suivi des encaissements et charges sur ${bounds.label}`}
+        buckets={receiptsVsExpensesSeries}
+        totalRecettes={encaissementsPeriod}
+        totalDepenses={depensesPeriod}
+      />
+
       {/* ── Alertes Immédiates Métiers ── */}
-      {(matieresStockFaible.length > 0 || cmdsUrgentes.length > 0 || devisExpires.length > 0 || cmdsTermineesNonLivrees.length > 0 || cmdsLivreesNonSoldees.length > 0) && (
+      {(matieresStockFaible.length > 0 ||
+        cmdsUrgentes.length > 0 ||
+        devisExpires.length > 0 ||
+        cmdsTermineesNonLivrees.length > 0 ||
+        cmdsLivreesNonSoldees.length > 0) && (
         <div className="bg-amber-50/70 border border-amber-200 rounded-3xl p-4 space-y-2.5 shadow-xs">
           <div className="flex items-center gap-2 text-amber-900 font-bold text-xs uppercase tracking-wider">
             <AlertTriangle className="w-4 h-4 text-amber-600" />
-            Alertes Opérationnelles Imprimerie ({matieresStockFaible.length + cmdsUrgentes.length + devisExpires.length + cmdsTermineesNonLivrees.length + cmdsLivreesNonSoldees.length})
+            Alertes Opérationnelles Imprimerie (
+            {matieresStockFaible.length +
+              cmdsUrgentes.length +
+              devisExpires.length +
+              cmdsTermineesNonLivrees.length +
+              cmdsLivreesNonSoldees.length}
+            )
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-2.5 text-xs">
@@ -262,7 +474,6 @@ export const ImprimerieDashboardPage: React.FC = () => {
                 <ArrowRight className="w-4 h-4 text-amber-500" />
               </div>
             )}
-
             {cmdsUrgentes.length > 0 && (
               <div
                 onClick={() => navigate(`${prefix}/devis`)}
@@ -275,7 +486,6 @@ export const ImprimerieDashboardPage: React.FC = () => {
                 <ArrowRight className="w-4 h-4 text-rose-500" />
               </div>
             )}
-
             {devisExpires.length > 0 && (
               <div
                 onClick={() => navigate(`${prefix}/devis`)}
@@ -288,20 +498,20 @@ export const ImprimerieDashboardPage: React.FC = () => {
                 <ArrowRight className="w-4 h-4 text-slate-400" />
               </div>
             )}
-
             {cmdsTermineesNonLivrees.length > 0 && (
               <div
                 onClick={() => navigate(`${prefix}/devis`)}
                 className="bg-white p-2.5 rounded-xl border border-blue-200 text-blue-800 cursor-pointer hover:bg-blue-50/50 transition flex items-center justify-between"
               >
                 <div>
-                  <span className="font-bold block">{cmdsTermineesNonLivrees.length} prête(s) non livrée(s)</span>
+                  <span className="font-bold block">
+                    {cmdsTermineesNonLivrees.length} prête(s) non livrée(s)
+                  </span>
                   <span className="text-[10px] text-slate-500">Avertir le client</span>
                 </div>
                 <ArrowRight className="w-4 h-4 text-blue-500" />
               </div>
             )}
-
             {cmdsLivreesNonSoldees.length > 0 && (
               <div
                 onClick={() => navigate(`${prefix}/caisse`)}
@@ -343,43 +553,36 @@ export const ImprimerieDashboardPage: React.FC = () => {
             <span className="text-xl font-black text-slate-800 block mt-1">{aConcevoir}</span>
             <span className="text-[10px] text-slate-400">Graphiste</span>
           </div>
-
           <div className="p-3 bg-amber-50 rounded-2xl border border-amber-200 text-center">
             <span className="text-[11px] font-bold text-amber-700 block uppercase">À valider</span>
             <span className="text-xl font-black text-amber-800 block mt-1">{aValider}</span>
             <span className="text-[10px] text-amber-600">B.A.T. Client</span>
           </div>
-
           <div className="p-3 bg-indigo-50 rounded-2xl border border-indigo-200 text-center">
             <span className="text-[11px] font-bold text-indigo-700 block uppercase">En production</span>
             <span className="text-xl font-black text-indigo-800 block mt-1">{enProduction}</span>
             <span className="text-[10px] text-indigo-600">Préparation</span>
           </div>
-
           <div className="p-3 bg-pink-50 rounded-2xl border border-pink-200 text-center">
             <span className="text-[11px] font-bold text-pink-700 block uppercase">En impression</span>
             <span className="text-xl font-black text-pink-800 block mt-1">{enImpression}</span>
             <span className="text-[10px] text-pink-600">Machines</span>
           </div>
-
           <div className="p-3 bg-purple-50 rounded-2xl border border-purple-200 text-center">
             <span className="text-[11px] font-bold text-purple-700 block uppercase">En finition</span>
             <span className="text-xl font-black text-purple-800 block mt-1">{enFinition}</span>
             <span className="text-[10px] text-purple-600">Découpe / Œillets</span>
           </div>
-
           <div className="p-3 bg-emerald-50 rounded-2xl border border-emerald-200 text-center">
             <span className="text-[11px] font-bold text-emerald-700 block uppercase">Terminé</span>
             <span className="text-xl font-black text-emerald-800 block mt-1">{termines}</span>
             <span className="text-[10px] text-emerald-600">Prêt à livrer</span>
           </div>
-
           <div className="p-3 bg-rose-50 rounded-2xl border border-rose-200 text-center">
             <span className="text-[11px] font-bold text-rose-700 block uppercase">Att. Paiement</span>
             <span className="text-xl font-black text-rose-800 block mt-1">{enAttentePaiement}</span>
             <span className="text-[10px] text-rose-600">Solde dû</span>
           </div>
-
           <div className="p-3 bg-blue-50 rounded-2xl border border-blue-200 text-center">
             <span className="text-[11px] font-bold text-blue-700 block uppercase">Livré</span>
             <span className="text-xl font-black text-blue-800 block mt-1">{livres}</span>
@@ -388,7 +591,7 @@ export const ImprimerieDashboardPage: React.FC = () => {
         </div>
       </div>
 
-      {/* ── Dernières Commandes & Commandes Prioritaires ── */}
+      {/* ── Dernières Commandes & Matières ── */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2 bg-white rounded-3xl border border-slate-200 shadow-xs overflow-hidden">
           <div className="p-4 border-b border-slate-100 flex items-center justify-between">
@@ -410,17 +613,22 @@ export const ImprimerieDashboardPage: React.FC = () => {
           ) : (
             <div className="divide-y divide-slate-100 text-xs">
               {commandes.slice(0, 6).map((cmd) => (
-                <div key={cmd.id} className="p-3.5 hover:bg-slate-50 flex items-center justify-between gap-3 transition">
+                <div
+                  key={cmd.id}
+                  className="p-3.5 hover:bg-slate-50 flex items-center justify-between gap-3 transition"
+                >
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <span className="font-mono font-bold text-slate-900">{cmd.numero_commande}</span>
-                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                        cmd.priorite === 'tres_urgente'
-                          ? 'bg-rose-100 text-rose-700'
-                          : cmd.priorite === 'urgente'
-                          ? 'bg-amber-100 text-amber-700'
-                          : 'bg-slate-100 text-slate-600'
-                      }`}>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                          cmd.priorite === 'tres_urgente'
+                            ? 'bg-rose-100 text-rose-700'
+                            : cmd.priorite === 'urgente'
+                            ? 'bg-amber-100 text-amber-700'
+                            : 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
                         {cmd.priorite}
                       </span>
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-pink-50 text-pink-700">
@@ -428,13 +636,23 @@ export const ImprimerieDashboardPage: React.FC = () => {
                       </span>
                     </div>
                     <p className="font-semibold text-slate-800 truncate mt-1">{cmd.titre_travail}</p>
-                    <p className="text-[11px] text-slate-400">Client : {cmd.client_nom} • Date : {cmd.date_commande}</p>
+                    <p className="text-[11px] text-slate-400">
+                      Client : {cmd.client_nom} • Date : {cmd.date_commande}
+                    </p>
                   </div>
 
                   <div className="text-right shrink-0">
-                    <span className="font-black text-slate-900 block">{cmd.total_ttc.toLocaleString('fr-FR')} F</span>
-                    <span className={`text-[10px] font-bold block ${cmd.solde_restant > 0 ? 'text-amber-600' : 'text-emerald-600'}`}>
-                      {cmd.solde_restant > 0 ? `Reste : ${cmd.solde_restant.toLocaleString('fr-FR')} F` : 'Soldé ✓'}
+                    <span className="font-black text-slate-900 block">
+                      {cmd.total_ttc.toLocaleString('fr-FR')} F
+                    </span>
+                    <span
+                      className={`text-[10px] font-bold block ${
+                        cmd.solde_restant > 0 ? 'text-amber-600' : 'text-emerald-600'
+                      }`}
+                    >
+                      {cmd.solde_restant > 0
+                        ? `Reste : ${cmd.solde_restant.toLocaleString('fr-FR')} F`
+                        : 'Soldé ✓'}
                     </span>
                   </div>
                 </div>
@@ -443,7 +661,6 @@ export const ImprimerieDashboardPage: React.FC = () => {
           )}
         </div>
 
-        {/* ── Stocks Matières Critiques & Raccourcis ── */}
         <div className="space-y-4">
           <div className="bg-white p-4 rounded-3xl border border-slate-200 shadow-xs space-y-3">
             <div className="flex items-center justify-between">
@@ -459,22 +676,33 @@ export const ImprimerieDashboardPage: React.FC = () => {
             </div>
 
             {matieres.length === 0 ? (
-              <p className="text-xs text-slate-400 py-4 text-center">Aucune matière première enregistrée.</p>
+              <p className="text-xs text-slate-400 py-4 text-center">
+                Aucune matière première enregistrée.
+              </p>
             ) : (
               <div className="space-y-2 text-xs">
                 {matieres.slice(0, 5).map((m) => {
                   const isLow = Number(m.stock_actuel) <= Number(m.stock_minimum)
                   return (
-                    <div key={m.id} className="p-2.5 rounded-xl border border-slate-100 flex items-center justify-between">
+                    <div
+                      key={m.id}
+                      className="p-2.5 rounded-xl border border-slate-100 flex items-center justify-between"
+                    >
                       <div>
                         <span className="font-bold text-slate-800 block truncate">{m.nom}</span>
                         <span className="text-[10px] text-slate-400">Unité : {m.unite}</span>
                       </div>
                       <div className="text-right">
-                        <span className={`font-black block ${isLow ? 'text-rose-600' : 'text-slate-900'}`}>
+                        <span
+                          className={`font-black block ${isLow ? 'text-rose-600' : 'text-slate-900'}`}
+                        >
                           {m.stock_actuel} {m.unite}
                         </span>
-                        {isLow && <span className="text-[9px] text-rose-600 font-bold block">Alerte Mini ({m.stock_minimum})</span>}
+                        {isLow && (
+                          <span className="text-[9px] text-rose-600 font-bold block">
+                            Alerte Mini ({m.stock_minimum})
+                          </span>
+                        )}
                       </div>
                     </div>
                   )
@@ -485,16 +713,16 @@ export const ImprimerieDashboardPage: React.FC = () => {
 
           <div className="bg-gradient-to-br from-pink-600 to-rose-700 text-white p-5 rounded-3xl shadow-sm space-y-3">
             <h4 className="font-black text-sm flex items-center gap-1.5">
-              <Sparkles className="w-4 h-4" /> Espace Rentabilité Métier
+              <BarChart3 className="w-4 h-4" /> Rapports Complets Imprimerie
             </h4>
             <p className="text-xs text-pink-100 leading-relaxed">
-              Consultez les marges réelles déduites de vos consommations effectives, chutes et sous-traitances.
+              Accédez aux états détaillés des productions, consommations matières et analyses financières complètes.
             </p>
             <button
               onClick={() => navigate(`${prefix}/reporting`)}
-              className="w-full py-2 bg-white text-pink-700 hover:bg-pink-50 font-bold rounded-xl text-xs transition"
+              className="w-full py-2 bg-white text-pink-700 hover:bg-pink-50 font-bold rounded-xl text-xs transition cursor-pointer"
             >
-              Rapport de rentabilité par prestation
+              Ouvrir les rapports détaillés
             </button>
           </div>
         </div>

@@ -3,7 +3,25 @@
 // Conforme Spécification Section 4.1
 // =============================================================================
 
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useMemo } from 'react'
+import { extractCotonouDate } from '../../../services/hubFinancialService'
+import { isCancelledStatus } from '../../../lib/sectorDashboardMetrics'
+import {
+  SectorPeriodPreset,
+  computePeriodBounds,
+  calcPercentEvolution,
+  buildDailyRevenueSeries,
+  buildCategoryDistribution,
+  buildReceiptsVsExpensesSeries,
+  getExpenseCotonouDate,
+  getCotonouTodayStr,
+} from '../../../lib/sectorDashboardMetrics'
+import { SectorPeriodFilterBar } from '../../../components/dashboard/sector/SectorPeriodFilterBar'
+import {
+  RevenueEvolutionChart,
+  CategoryDonutChart,
+  ReceiptsExpensesHistogram,
+} from '../../../components/dashboard/sector/SectorChartsSuite'
 import {
   Wrench, Car, Clock, CheckCircle2, AlertTriangle, DollarSign,
   Plus, Calendar, ArrowUpRight, Shield, Layers, RefreshCw, FileText,
@@ -23,13 +41,19 @@ export const GarageDashboardPage: React.FC = () => {
   const { toast } = useUIStore()
 
   const [loading, setLoading] = useState(true)
+  const [periodPreset, setPeriodPreset] = useState<SectorPeriodPreset>('month')
+  const [customStart, setCustomStart] = useState<string>(() => getCotonouTodayStr())
+  const [customEnd, setCustomEnd] = useState<string>(() => getCotonouTodayStr())
+  const bounds = useMemo(
+    () => computePeriodBounds(periodPreset, customStart, customEnd),
+    [periodPreset, customStart, customEnd]
+  )
   const [vehicules, setVehicules] = useState<GarageVehicule[]>([])
   const [ordres, setOrdres] = useState<GarageOrdreReparation[]>([])
+  const [allSales, setAllSales] = useState<any[]>([])
+  const [allExpenses, setAllExpenses] = useState<any[]>([])
   const [devisAttenteCount, setDevisAttenteCount] = useState(0)
   const [alertesAssuranceCount, setAlertesAssuranceCount] = useState(0)
-  const [caMois, setCaMois] = useState(0)
-  const [encaissementsMois, setEncaissementsMois] = useState(0)
-  const [creancesClients, setCreancesClients] = useState(0)
 
   const prefix = `/app/${sectorSlug || 'garage'}`
 
@@ -64,29 +88,16 @@ export const GarageDashboardPage: React.FC = () => {
       setOrdres(ordList)
 
       // 3. Calculs financiers & devis
-      const [devRes, salesRes] = await Promise.all([
+      const [devRes, salesRes, expRes] = await Promise.all([
         supabaseTenant('garage_devis').select('id, statut').eq('statut', 'EN_ATTENTE_CLIENT'),
-        supabaseTenant('sales').select('total_amount, payment_status, created_at').limit(100)
+        supabaseTenant('sales').select('total_amount, payment_status, created_at').limit(600),
+        supabaseTenant('expenses').select('*').limit(400),
       ])
       setDevisAttenteCount(devRes.data?.length || 0)
-
-      if (salesRes.data) {
-        let totalSales = 0
-        let totalPaid = 0
-        let totalDebt = 0
-        salesRes.data.forEach((s: any) => {
-          const amt = Number(s.total_amount) || 0
-          totalSales += amt
-          if (s.payment_status === 'PAYE' || s.payment_status === 'PAID') {
-            totalPaid += amt
-          } else {
-            totalDebt += amt
-          }
-        })
-        setCaMois(totalSales)
-        setEncaissementsMois(totalPaid)
-        setCreancesClients(totalDebt)
-      }
+      setAllSales(salesRes.data || [])
+      setAllExpenses(
+        (expRes.data || []).filter((e: any) => !isCancelledStatus(e.status || e.statut))
+      )
     } catch (err: any) {
       console.warn('[GarageDashboard] Erreur chargement dashboard:', err.message)
     } finally {
@@ -97,6 +108,74 @@ export const GarageDashboardPage: React.FC = () => {
   useEffect(() => {
     loadDashboardData()
   }, [loadDashboardData])
+
+  const getSaleDate = (s: any) => extractCotonouDate(s.date_vente || s.order_date, s.created_at)
+  const salesPeriod = useMemo(
+    () =>
+      allSales.filter((s) => {
+        const d = getSaleDate(s)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [allSales, bounds.startStr, bounds.endStr]
+  )
+  const salesPrev = useMemo(
+    () =>
+      allSales.filter((s) => {
+        const d = getSaleDate(s)
+        return d >= bounds.prevStartStr && d <= bounds.prevEndStr
+      }),
+    [allSales, bounds.prevStartStr, bounds.prevEndStr]
+  )
+  const expensesPeriod = useMemo(
+    () =>
+      allExpenses.filter((e) => {
+        const d = getExpenseCotonouDate(e)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [allExpenses, bounds.startStr, bounds.endStr]
+  )
+  const caMois = salesPeriod.reduce((sum, s) => sum + (Number(s.total_amount) || 0), 0)
+  const caPrev = salesPrev.reduce((sum, s) => sum + (Number(s.total_amount) || 0), 0)
+  const caEvolution = useMemo(() => calcPercentEvolution(caMois, caPrev), [caMois, caPrev])
+  const encaissementsMois = salesPeriod
+    .filter((s) => s.payment_status === 'PAYE' || s.payment_status === 'PAID')
+    .reduce((sum, s) => sum + (Number(s.total_amount) || 0), 0)
+  const creancesClients = Math.max(0, caMois - encaissementsMois)
+  const depensesPeriod = expensesPeriod.reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
+
+  const revenueSeries = useMemo(
+    () =>
+      buildDailyRevenueSeries(
+        salesPeriod,
+        bounds,
+        getSaleDate,
+        (s) => Number(s.total_amount) || 0,
+        (s) => s.created_at
+      ),
+    [salesPeriod, bounds]
+  )
+  const orSlices = useMemo(
+    () =>
+      buildCategoryDistribution(
+        ordres,
+        (o) => o.statut || 'EN_COURS',
+        (o) => Number(o.montant_ttc || 1)
+      ),
+    [ordres]
+  )
+  const receiptsVsExpensesSeries = useMemo(
+    () =>
+      buildReceiptsVsExpensesSeries(
+        salesPeriod.filter((s) => s.payment_status === 'PAYE' || s.payment_status === 'PAID'),
+        expensesPeriod,
+        bounds,
+        getSaleDate,
+        (s) => Number(s.total_amount) || 0,
+        getExpenseCotonouDate,
+        (e) => Number(e.amount) || 0
+      ),
+    [salesPeriod, expensesPeriod, bounds]
+  )
 
   // Métriques d'exploitation
   const vehiculesPresents = ordres.filter(o => !['LIVRE', 'CLOTURE', 'ANNULE'].includes(o.statut)).length
@@ -136,7 +215,7 @@ export const GarageDashboardPage: React.FC = () => {
             Pilotage Atelier & Réparations
           </h1>
           <p className="text-sm text-slate-300 mt-1">
-            Gestion des véhicules en atelier, ordres de réparation, réceptions et rentabilité des travaux.
+            Gestion des véhicules en atelier, ordres de réparation, réceptions et suivi d'activité.
           </p>
         </div>
 
@@ -164,6 +243,17 @@ export const GarageDashboardPage: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* ── Filtre de Période ── */}
+      <SectorPeriodFilterBar
+        preset={periodPreset}
+        onPresetChange={setPeriodPreset}
+        customStart={customStart}
+        customEnd={customEnd}
+        onCustomStartChange={setCustomStart}
+        onCustomEndChange={setCustomEnd}
+        bounds={bounds}
+      />
 
       {/* ── Cartes d'Indicateurs Opérationnels ── */}
       <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -248,6 +338,36 @@ export const GarageDashboardPage: React.FC = () => {
           </p>
         </div>
       </div>
+
+      {/* ── Graphiques Permanents Atelier & Garage ── */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-7">
+          <RevenueEvolutionChart
+            title="Évolution du Chiffre d'Affaires Atelier"
+            subtitle={`Période : ${bounds.label}`}
+            series={revenueSeries}
+            totalAmount={caMois}
+            evolution={caEvolution}
+            comparisonLabel={bounds.comparisonLabel}
+            accentColor="#10b981"
+          />
+        </div>
+        <div className="lg:col-span-5">
+          <CategoryDonutChart
+            title="Répartition des Ordres par Statut"
+            subtitle="État du portefeuille d'interventions"
+            slices={orSlices}
+          />
+        </div>
+      </div>
+
+      <ReceiptsExpensesHistogram
+        title="Encaissements vs Dépenses Atelier"
+        subtitle={`Flux enregistrés sur ${bounds.label}`}
+        buckets={receiptsVsExpensesSeries}
+        totalRecettes={encaissementsMois}
+        totalDepenses={depensesPeriod}
+      />
 
       {/* ── Liste des Ordres de Réparation Récents ── */}
       <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-slate-200 dark:border-slate-800 shadow-sm">

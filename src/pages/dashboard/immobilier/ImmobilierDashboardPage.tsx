@@ -3,7 +3,27 @@
 // Conforme : Données 100% réelles, zéro valeur fictive, isolation company_id
 // =============================================================================
 
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useMemo } from 'react'
+import { supabase } from '../../../lib/supabase'
+import { filterItemsForSector } from '../../../lib/sectorClient'
+import { extractCotonouDate } from '../../../services/hubFinancialService'
+import {
+  SectorPeriodPreset,
+  computePeriodBounds,
+  calcPercentEvolution,
+  buildDailyRevenueSeries,
+  buildCategoryDistribution,
+  buildReceiptsVsExpensesSeries,
+  getExpenseCotonouDate,
+  getCotonouTodayStr,
+  isCancelledStatus,
+} from '../../../lib/sectorDashboardMetrics'
+import { SectorPeriodFilterBar } from '../../../components/dashboard/sector/SectorPeriodFilterBar'
+import {
+  RevenueEvolutionChart,
+  CategoryDonutChart,
+  ReceiptsExpensesHistogram,
+} from '../../../components/dashboard/sector/SectorChartsSuite'
 import { Link } from 'react-router-dom'
 import {
   Building2, Home, Key, FileCheck, AlertTriangle, Users,
@@ -24,6 +44,15 @@ export const ImmobilierDashboardPage: React.FC = () => {
   const { toast } = useUIStore()
 
   const [loading, setLoading] = useState(true)
+  const [periodPreset, setPeriodPreset] = useState<SectorPeriodPreset>('month')
+  const [customStart, setCustomStart] = useState<string>(() => getCotonouTodayStr())
+  const [customEnd, setCustomEnd] = useState<string>(() => getCotonouTodayStr())
+  const bounds = useMemo(
+    () => computePeriodBounds(periodPreset, customStart, customEnd),
+    [periodPreset, customStart, customEnd]
+  )
+  const [quittances, setQuittances] = useState<any[]>([])
+  const [expensesImmo, setExpensesImmo] = useState<any[]>([])
   const [kpis, setKpis] = useState<ImmobilierKPIs>({
     nbBiens: 0,
     nbUnites: 0,
@@ -49,8 +78,28 @@ export const ImmobilierDashboardPage: React.FC = () => {
     if (!companyId) return
     setLoading(true)
     try {
-      const res = await immobilierService.getDashboardKPIs(companyId, sectorSlug)
+      const [res, qRes, expRes] = await Promise.all([
+        immobilierService.getDashboardKPIs(companyId, sectorSlug),
+        supabase
+          .from('location_quittances')
+          .select('*')
+          .eq('company_id', companyId)
+          .order('created_at', { ascending: false })
+          .limit(500),
+        supabase
+          .from('expenses')
+          .select('*')
+          .eq('company_id', companyId)
+          .order('created_at', { ascending: false })
+          .limit(400),
+      ])
       setKpis(res)
+      setQuittances(qRes.data || [])
+      setExpensesImmo(
+        filterItemsForSector(expRes.data || [], sectorSlug || 'immobilier').filter(
+          (e: any) => !isCancelledStatus(e.status || e.statut)
+        )
+      )
     } catch (err: any) {
       console.error('[IMMO-DASHBOARD] Erreur:', err)
       toast.error('Erreur', 'Impossible de charger les indicateurs immobiliers')
@@ -62,6 +111,76 @@ export const ImmobilierDashboardPage: React.FC = () => {
   useEffect(() => {
     loadData()
   }, [loadData])
+
+  const getQuitDate = (q: any) => extractCotonouDate(q.date_paiement, q.created_at)
+  const quittancesPeriod = useMemo(
+    () =>
+      quittances.filter((q) => {
+        const d = getQuitDate(q)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [quittances, bounds.startStr, bounds.endStr]
+  )
+  const quittancesPrev = useMemo(
+    () =>
+      quittances.filter((q) => {
+        const d = getQuitDate(q)
+        return d >= bounds.prevStartStr && d <= bounds.prevEndStr
+      }),
+    [quittances, bounds.prevStartStr, bounds.prevEndStr]
+  )
+  const expensesPeriod = useMemo(
+    () =>
+      expensesImmo.filter((e) => {
+        const d = getExpenseCotonouDate(e)
+        return d >= bounds.startStr && d <= bounds.endStr
+      }),
+    [expensesImmo, bounds.startStr, bounds.endStr]
+  )
+  const getQuitAmt = (q: any) =>
+    Number(q.montant_paye || q.montant_total || q.loyer_mensuel || q.commission_agence || 0)
+  const encaissePeriod = quittancesPeriod.reduce((s, q) => s + getQuitAmt(q), 0)
+  const encaissePrev = quittancesPrev.reduce((s, q) => s + getQuitAmt(q), 0)
+  const loyerEvolution = useMemo(
+    () => calcPercentEvolution(encaissePeriod, encaissePrev),
+    [encaissePeriod, encaissePrev]
+  )
+  const depensesPeriod = expensesPeriod.reduce((s, e) => s + Number(e.amount || 0), 0)
+
+  const loyerSeries = useMemo(
+    () =>
+      buildDailyRevenueSeries(
+        quittancesPeriod,
+        bounds,
+        getQuitDate,
+        getQuitAmt,
+        (q) => q.created_at
+      ),
+    [quittancesPeriod, bounds]
+  )
+
+  const parcSlices = useMemo(() => {
+    const items = [
+      { label: 'Logements Occupés', val: kpis.occupes },
+      { label: 'Disponibles', val: kpis.disponibles },
+      { label: 'En Travaux', val: kpis.enTravaux },
+    ].filter((x) => x.val > 0)
+    return buildCategoryDistribution(items, (x) => x.label, (x) => x.val)
+  }, [kpis.occupes, kpis.disponibles, kpis.enTravaux])
+
+  const immoHistogram = useMemo(
+    () =>
+      buildReceiptsVsExpensesSeries(
+        quittancesPeriod,
+        expensesPeriod,
+        bounds,
+        getQuitDate,
+        getQuitAmt,
+        getExpenseCotonouDate,
+        (e) => Number(e.amount || 0)
+      ),
+    [quittancesPeriod, expensesPeriod, bounds]
+  )
 
   const prefix = `/app/${sectorSlug || 'immobilier'}`
 
@@ -107,6 +226,17 @@ export const ImmobilierDashboardPage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Filtre de Période */}
+      <SectorPeriodFilterBar
+        preset={periodPreset}
+        onPresetChange={setPeriodPreset}
+        customStart={customStart}
+        customEnd={customEnd}
+        onCustomStartChange={setCustomStart}
+        onCustomEndChange={setCustomEnd}
+        bounds={bounds}
+      />
 
       {/* Rangée 1 : Indicateurs Clés de Performance */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -204,6 +334,36 @@ export const ImmobilierDashboardPage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Graphiques Permanents Immobilier */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-7">
+          <RevenueEvolutionChart
+            title="Évolution des Loyers & Quittances Encaissés"
+            subtitle={`Période : ${bounds.label}`}
+            series={loyerSeries}
+            totalAmount={encaissePeriod}
+            evolution={loyerEvolution}
+            comparisonLabel={bounds.comparisonLabel}
+            accentColor="#7c3aed"
+          />
+        </div>
+        <div className="lg:col-span-5">
+          <CategoryDonutChart
+            title="État du Parc Immobilier"
+            subtitle="Répartition des biens gérés"
+            slices={parcSlices}
+          />
+        </div>
+      </div>
+
+      <ReceiptsExpensesHistogram
+        title="Recettes Locatives vs Dépenses d'Entretien & Gestion"
+        subtitle={`Comparaison sur ${bounds.label}`}
+        buckets={immoHistogram}
+        totalRecettes={encaissePeriod}
+        totalDepenses={depensesPeriod}
+      />
 
       {/* Rangée 2 : Échéancier des Impayés par Ancienneté & Alertes Contrats */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
