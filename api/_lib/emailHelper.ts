@@ -40,10 +40,10 @@ const OFFICIAL_SUPABASE_ANON_KEY = 'sb_publishable_GxeQWvSKrMpnH9VkAEfGFQ_I_uKxa
 
 function sanitizeSupabaseUrl(raw?: string): string {
   if (!raw || typeof raw !== 'string') return OFFICIAL_SUPABASE_URL
-  const trimmed = raw.trim().replace(/["']/g, '')
+  const trimmed = raw.trim().replace(/[\r\n\t"']/g, '').replace(/\/+$/, '')
   // Sécurité absolue : Une adresse email (contenant @) ne peut JAMAIS être une URL Supabase
-  if (trimmed.includes('@')) {
-    console.warn('[emailHelper] Attention : La variable d\'environnement SUPABASE_URL contient une adresse email. Repli automatique sur l\'URL Supabase certifiée.')
+  if (!trimmed || trimmed.includes('@')) {
+    console.warn('[emailHelper] Attention : La variable d\'environnement SUPABASE_URL contient une valeur invalide. Repli automatique sur l\'URL Supabase certifiée.')
     return OFFICIAL_SUPABASE_URL
   }
   let withProto = trimmed
@@ -52,40 +52,146 @@ function sanitizeSupabaseUrl(raw?: string): string {
   }
   try {
     const parsed = new URL(withProto)
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return withProto
+    const host = parsed.hostname.toLowerCase()
+    const isValidSupabaseHost = host.endsWith('.supabase.co') || host.endsWith('.supabase.in')
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && isValidSupabaseHost) {
+      return `${parsed.protocol}//${parsed.host}`
     }
+    console.warn(`[emailHelper] Hostname SUPABASE_URL suspect (${host}). Repli sur l'URL certifiée.`)
   } catch (_) {}
   return OFFICIAL_SUPABASE_URL
 }
 
 function sanitizeSupabaseKey(raw?: string): string {
   if (!raw || typeof raw !== 'string') return OFFICIAL_SUPABASE_ANON_KEY
-  const trimmed = raw.trim().replace(/["']/g, '')
-  if (trimmed.includes('@') || trimmed.length < 10) {
+  // Supprimer tout espace, retour à la ligne ou caractère de contrôle qui fait échouer undici fetch()
+  const trimmed = raw.replace(/[\r\n\t\s"']/g, '')
+  if (!trimmed || trimmed.includes('@') || trimmed.length < 15 || !/^[\x21-\x7E]+$/.test(trimmed)) {
+    console.warn('[emailHelper] Clé Supabase invalide ou contenant des caractères non-ASCII. Repli sur la clé officielle.')
     return OFFICIAL_SUPABASE_ANON_KEY
   }
   return trimmed
 }
 
-export function getSupabaseClient() {
+function getResolvedSupabaseConfig(): { url: string; key: string; isServiceRole: boolean } {
   const rawUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL
   const finalUrl = sanitizeSupabaseUrl(rawUrl)
 
-  const rawKey =
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.SUPABASE_SERVICE_SECRET_ROLE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_ANON_KEY ||
-    process.env.SUPABASE_ANON_KEY
+  const srk = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_SECRET_ROLE_KEY || '').replace(/[\r\n\t\s"']/g, '')
+  const hasValidSrk = Boolean(srk && srk.length >= 20 && !srk.includes('@') && /^[\x21-\x7E]+$/.test(srk))
+  const rawKey = hasValidSrk
+    ? srk
+    : (process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY)
   const finalKey = sanitizeSupabaseKey(rawKey)
+  return { url: finalUrl, key: finalKey, isServiceRole: hasValidSrk }
+}
+
+/**
+ * Fetch resilient avec timeout explicite (évite les blocages infinis undici sur Vercel)
+ */
+function createServerResilientFetch(timeoutMs = 7000) {
+  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      const mergedInit: RequestInit = {
+        ...init,
+        signal: init?.signal || controller.signal,
+      }
+      return await fetch(input, mergedInit)
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+}
+
+export function getSupabaseClient() {
+  const { url: finalUrl, key: finalKey } = getResolvedSupabaseConfig()
 
   try {
-    return createClient(finalUrl, finalKey, { auth: { persistSession: false, autoRefreshToken: false } })
+    return createClient(finalUrl, finalKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: { fetch: createServerResilientFetch(7000) },
+    })
   } catch (err) {
     console.warn('[emailHelper] Erreur initialisation client Supabase, repli certifié :', err)
-    return createClient(OFFICIAL_SUPABASE_URL, OFFICIAL_SUPABASE_ANON_KEY, { auth: { persistSession: false, autoRefreshToken: false } })
+    return createClient(OFFICIAL_SUPABASE_URL, OFFICIAL_SUPABASE_ANON_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: { fetch: createServerResilientFetch(7000) },
+    })
   }
+}
+
+/**
+ * Lecture résiliente de parametres_destinataires (retry réseau + repli REST direct sur l'URL certifiée).
+ * Élimine définitivement les échecs transitoires "TypeError: fetch failed" sur Vercel Serverless.
+ */
+export async function fetchDestinatairesResilient(companyId: string): Promise<{
+  data: any[] | null
+  error: string | null
+  attempts: number
+}> {
+  const { url, key } = getResolvedSupabaseConfig()
+  const candidates: Array<{ baseUrl: string; apiKey: string; label: string }> = [
+    { baseUrl: url, apiKey: key, label: 'env_sdk' },
+    { baseUrl: url, apiKey: key, label: 'env_rest_retry' },
+  ]
+  if (url !== OFFICIAL_SUPABASE_URL || key !== OFFICIAL_SUPABASE_ANON_KEY) {
+    candidates.push({ baseUrl: OFFICIAL_SUPABASE_URL, apiKey: OFFICIAL_SUPABASE_ANON_KEY, label: 'official_fallback' })
+  }
+
+  let lastError = 'Erreur inconnue'
+  let attempts = 0
+
+  for (const cand of candidates) {
+    attempts += 1
+    try {
+      const endpoint =
+        `${cand.baseUrl}/rest/v1/parametres_destinataires` +
+        `?select=id,email,nom,actif,is_active,company_id,site_id,sector_id,sector_slug` +
+        `&company_id=eq.${encodeURIComponent(companyId)}` +
+        `&order=created_at.desc&limit=500`
+
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 7000)
+      const res = await fetch(endpoint, {
+        method: 'GET',
+        headers: {
+          apikey: cand.apiKey,
+          Authorization: `Bearer ${cand.apiKey}`,
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      })
+      clearTimeout(timer)
+
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '')
+        lastError = `HTTP ${res.status} (${cand.label}): ${errBody.slice(0, 200)}`
+        // 401/403 avec service_role invalide -> essayer immédiatement le candidat suivant
+        if (res.status === 401 || res.status === 403 || res.status >= 500) {
+          continue
+        }
+        return { data: null, error: lastError, attempts }
+      }
+
+      const rows = await res.json()
+      if (Array.isArray(rows)) {
+        return { data: rows, error: null, attempts }
+      }
+      lastError = `Réponse inattendue (${cand.label})`
+    } catch (err: any) {
+      const isAbort = err?.name === 'AbortError'
+      lastError = isAbort
+        ? `Délai dépassé (timeout 7s, ${cand.label})`
+        : `${err?.name || 'Error'}: ${err?.message || String(err)} (${cand.label})`
+      console.warn(`[emailHelper] Tentative ${attempts} lecture parametres_destinataires échouée :`, lastError)
+      // Courte pause avant retry réseau
+      await new Promise((r) => setTimeout(r, 250 * attempts))
+    }
+  }
+
+  return { data: null, error: lastError, attempts }
 }
 
 /**

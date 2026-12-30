@@ -389,16 +389,32 @@ export const ClotureCaisse: React.FC = () => {
             }
             setLastClosurePayload(mailPayload)
             const res = await envoyerRapportCaisseMail(mailPayload)
-            const sentCount = res.recipients?.length || targetEmails.length
-            setLastMailError(null)
-            toast.success('Rapport envoyé par email !', `Rapport PDF transmis à ${sentCount} destinataire(s).`)
+            if (res.noneConfigured) {
+              setLastMailError(res.message)
+              toast.warning(
+                'Clôture validée',
+                "Caisse clôturée avec succès. Aucun destinataire e-mail actif n'est configuré pour ce secteur."
+              )
+            } else if (res.partial) {
+              setLastMailError(res.error || "Certains rapports n'ont pas pu être transmis.")
+              toast.warning(
+                'Clôture validée',
+                "Caisse clôturée avec succès. Certains rapports n'ont pas pu être transmis. Consultez l'historique pour connaître les détails."
+              )
+            } else {
+              setLastMailError(null)
+              toast.success(
+                'Rapport envoyé par email !',
+                'Caisse clôturée avec succès. Rapport transmis à tous les destinataires.'
+              )
+            }
           } catch (e: any) {
             const errMsg = e?.message || 'Erreur SMTP ou réseau'
             console.error('[ClotureCaisse] Échec envoi email :', e)
             setLastMailError(errMsg)
-            toast.error(
-              'Échec d\'envoi du rapport par email',
-              `Clôture déjà enregistrée. Motif : ${errMsg}. Utilisez le bouton « Réessayer l'envoi » sans refaire la clôture.`
+            toast.warning(
+              'Clôture validée',
+              `Caisse clôturée avec succès. Certains rapports n'ont pas pu être transmis (${errMsg}). Utilisez « Réessayer l'envoi » sans refaire la clôture.`
             )
           }
         })()

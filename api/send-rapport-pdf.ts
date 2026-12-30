@@ -5,7 +5,7 @@
 // =============================================================================
 
 import type { VercelRequest, VercelResponse } from '@vercel/node'
-import { sendTrackedEmail, getActiveEmailProviderInfo, diagnoseEmailError, getSupabaseClient } from './_lib/emailHelper.ts'
+import { sendTrackedEmail, getActiveEmailProviderInfo, diagnoseEmailError, getSupabaseClient, fetchDestinatairesResilient } from './_lib/emailHelper.ts'
 
 // Cache en mémoire pour protection anti-doublon et idempotence (fenêtre 2 minutes)
 const recentDispatches = new Map<string, { timestamp: number; recipients: string[]; messageId?: string }>()
@@ -296,43 +296,32 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const seenEmails = new Set<string>()
 
     let dbReadError: string | null = null
-    try {
-      const { data: dbDest, error: dbErr } = await supabase
-        .from('parametres_destinataires')
-        .select('id, email, nom, actif, is_active, company_id, site_id, sector_id, sector_slug')
-        .eq('company_id', companyId)
-        .order('created_at', { ascending: false })
-        .limit(500)
+    const dbFetch = await fetchDestinatairesResilient(companyId)
+    if (dbFetch.error) {
+      dbReadError = dbFetch.error
+      console.error(`[send-rapport-pdf] Échec lecture parametres_destinataires après ${dbFetch.attempts} tentative(s) :`, dbReadError)
+    } else if (Array.isArray(dbFetch.data)) {
+      dbFetch.data.forEach((d: any) => {
+        const isAct = d.is_active !== false && d.actif !== false
+        if (!isAct || d.company_id !== companyId) return
 
-      if (dbErr) {
-        dbReadError = dbErr.message || 'Erreur lecture parametres_destinataires'
-        console.error('[send-rapport-pdf] Erreur lecture parametres_destinataires :', dbErr)
-      } else if (Array.isArray(dbDest)) {
-        dbDest.forEach((d: any) => {
-          const isAct = d.is_active !== false && d.actif !== false
-          if (!isAct || d.company_id !== companyId) return
+        const dSlug = canonicalSectorSlug(d.sector_slug || d.sector_id || '')
+        const dSecId = String(d.sector_id || '').trim()
+        const matchesSector = Boolean(
+          (dSlug && dSlug === cleanSectorSlug) ||
+          (dSecId && cleanSectorId && dSecId === cleanSectorId)
+        )
+        if (!matchesSector) return
 
-          const dSlug = canonicalSectorSlug(d.sector_slug || d.sector_id || '')
-          const dSecId = String(d.sector_id || '').trim()
-          const matchesSector = Boolean(
-            (dSlug && dSlug === cleanSectorSlug) ||
-            (dSecId && cleanSectorId && dSecId === cleanSectorId)
-          )
-          if (!matchesSector) return
+        // Isolation stricte par site : un destinataire appartient exactement à son site (ou 'default')
+        const dSite = String(d.site_id || '').trim() || 'default'
+        if (dSite !== cleanSiteId) {
+          return
+        }
 
-          // Isolation stricte par site : un destinataire appartient exactement à son site (ou 'default')
-          const dSite = String(d.site_id || '').trim() || 'default'
-          if (dSite !== cleanSiteId) {
-            return
-          }
-
-          const em = (d.email || '').trim().toLowerCase()
-          if (em && em.includes('@')) authorizedEmails.add(em)
-        })
-      }
-    } catch (err: any) {
-      dbReadError = err?.message || 'Exception lecture parametres_destinataires'
-      console.error('[send-rapport-pdf] Exception lecture parametres_destinataires :', err)
+        const em = (d.email || '').trim().toLowerCase()
+        if (em && em.includes('@')) authorizedEmails.add(em)
+      })
     }
 
     if (dbReadError) {
@@ -401,9 +390,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       return res.status(200).json({
         success: false,
+        status: 'none_configured',
+        noneConfigured: true,
         error: noDestError,
         diagnostic: 'Veuillez enregistrer ou activer au moins une adresse email dans "Destinataires du Rapport de Caisse" pour ce secteur et ce site.',
         rejectedEmails,
+        sentRecipients: [],
+        failedRecipients: [],
       })
     }
 
@@ -1078,79 +1071,128 @@ Plateforme GESTIO 229 ERP • www.gestio229.com
 
     const subject = `🏪 Fermeture de Caisse - ${secteur} - ${dateFormatted}`
 
-    // ── 6. Transmission via le moteur centralisé sendTrackedEmail ───────────
-    const sendResult = await sendTrackedEmail({
-      to: targetEmails,
-      subject,
-      html: htmlBody,
-      text: textBody,
-      emailType: 'cash_report',
-      attachments,
-      metadata: {
-        companyId,
-        siteId: cleanSiteId || undefined,
-        sectorId: cleanSectorId,
-        sectorSlug: cleanSectorSlug,
-        secteurId: cleanSectorSlug,
-        caisseId,
-        clotureId: explicitClotureId || idempotencyKey,
-        dateFormatted,
-        heureFormatted,
-        ca,
-        espece,
-        momo,
-        soldeFinal: soldePhysique,
-        ecart,
-        caissiere,
-        entreprise,
-      },
-    })
+    // ── 6. Transmission INDIVIDUELLE par destinataire via sendTrackedEmail ──
+    const sentRecipients: string[] = []
+    const failedRecipients: Array<{ email: string; error: string; diagnostic?: string }> = []
+    let lastProviderLabel = getActiveEmailProviderInfo().label
+    let lastProvider = 'none'
+    let lastMessageId: string | undefined
+    let lastLogId: string | undefined
 
-    if (sendResult.success) {
+    for (const recipientEmail of targetEmails) {
+      const singleResult = await sendTrackedEmail({
+        to: recipientEmail,
+        subject,
+        html: htmlBody,
+        text: textBody,
+        emailType: 'cash_report',
+        attachments,
+        metadata: {
+          companyId,
+          siteId: cleanSiteId || undefined,
+          sectorId: cleanSectorId,
+          sectorSlug: cleanSectorSlug,
+          secteurId: cleanSectorSlug,
+          caisseId,
+          clotureId: explicitClotureId || idempotencyKey,
+          dateFormatted,
+          heureFormatted,
+          ca,
+          espece,
+          momo,
+          soldeFinal: soldePhysique,
+          ecart,
+          caissiere,
+          entreprise,
+        },
+      })
+
+      lastProviderLabel = singleResult.providerLabel || lastProviderLabel
+      lastProvider = singleResult.provider || lastProvider
+      if (singleResult.logId) lastLogId = singleResult.logId
+
+      if (singleResult.success) {
+        sentRecipients.push(recipientEmail)
+        if (singleResult.messageId) lastMessageId = singleResult.messageId
+      } else {
+        failedRecipients.push({
+          email: recipientEmail,
+          error: singleResult.error || "Erreur lors de l'envoi email",
+          diagnostic: singleResult.diagnostic,
+        })
+      }
+    }
+
+    if (sentRecipients.length > 0 && failedRecipients.length === 0) {
       recentDispatches.set(idempotencyKey, {
         timestamp: Date.now(),
-        recipients: sendResult.recipients || targetEmails,
-        messageId: sendResult.messageId,
+        recipients: sentRecipients,
+        messageId: lastMessageId,
       })
 
       return res.status(200).json({
         success: true,
-        message: `Rapport transmis avec succès à ${sendResult.recipients?.length || targetEmails.length} destinataire(s) via ${sendResult.providerLabel}.`,
-        recipients: sendResult.recipients || targetEmails,
-        messageId: sendResult.messageId,
-        provider: sendResult.provider,
-        providerLabel: sendResult.providerLabel,
-        logId: sendResult.logId,
-      })
-    } else {
-      try {
-        await supabase.from('email_dispatch_queue').insert({
-          company_id: companyId,
-          site_id: cleanSiteId || null,
-          sector_id: cleanSectorId,
-          sector_slug: cleanSectorSlug,
-          caisse_id: caisseId || null,
-          cloture_id: idempotencyKey,
-          recipients: targetEmails,
-          subject,
-          status: 'pending',
-          attempts: 1,
-          last_error: sendResult.error || 'SMTP temporairement indisponible',
-          next_retry_at: new Date(Date.now() + 60000).toISOString(),
-          payload: { dateFormatted, heureFormatted, ca, espece, momo, soldePhysique, secteur },
-        })
-      } catch (_) {}
-
-      return res.status(200).json({
-        success: false,
-        queued: true,
-        error: sendResult.error || "Erreur lors de l'envoi du rapport de caisse.",
-        diagnostic: sendResult.diagnostic || 'Envoi placé en file de reprise automatique.',
-        recipients: targetEmails,
-        providerLabel: sendResult.providerLabel,
-        logId: sendResult.logId,
+        status: 'all_sent',
+        message: 'Caisse clôturée avec succès. Rapport transmis à tous les destinataires.',
+        recipients: sentRecipients,
+        sentRecipients,
+        failedRecipients: [],
+        messageId: lastMessageId,
+        provider: lastProvider,
+        providerLabel: lastProviderLabel,
+        logId: lastLogId,
       })
     }
+
+    if (sentRecipients.length > 0 && failedRecipients.length > 0) {
+      return res.status(200).json({
+        success: true,
+        partial: true,
+        status: 'partial',
+        message: "Caisse clôturée avec succès. Certains rapports n'ont pas pu être transmis. Consultez l'historique pour connaître les détails.",
+        recipients: sentRecipients,
+        sentRecipients,
+        failedRecipients,
+        error: failedRecipients.map((f) => `${f.email}: ${f.error}`).join(' | '),
+        diagnostic: failedRecipients[0]?.diagnostic,
+        provider: lastProvider,
+        providerLabel: lastProviderLabel,
+        logId: lastLogId,
+      })
+    }
+
+    // Aucun envoi réussi -> placer en file de reprise
+    const firstFail = failedRecipients[0]
+    try {
+      await supabase.from('email_dispatch_queue').insert({
+        company_id: companyId,
+        site_id: cleanSiteId || null,
+        sector_id: cleanSectorId,
+        sector_slug: cleanSectorSlug,
+        caisse_id: caisseId || null,
+        cloture_id: idempotencyKey,
+        recipients: failedRecipients.map((f) => f.email),
+        subject,
+        status: 'pending',
+        attempts: 1,
+        last_error: firstFail?.error || 'Service email temporairement indisponible',
+        next_retry_at: new Date(Date.now() + 60000).toISOString(),
+        payload: { dateFormatted, heureFormatted, ca, espece, momo, soldePhysique, secteur },
+      })
+    } catch (_) {}
+
+    return res.status(200).json({
+      success: false,
+      status: 'failed',
+      queued: true,
+      error: firstFail?.error || "Erreur lors de l'envoi du rapport de caisse.",
+      diagnostic: firstFail?.diagnostic || 'Envoi placé en file de reprise automatique.',
+      recipients: [],
+      sentRecipients: [],
+      failedRecipients,
+      providerLabel: lastProviderLabel,
+      logId: lastLogId,
+    })
   } catch (err: any) {
     console.error('[send-rapport-pdf] Erreur :', err)
     const diag = diagnoseEmailError(err)

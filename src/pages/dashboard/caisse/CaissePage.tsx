@@ -1997,8 +1997,8 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
 
         if (recipientEmails.length === 0) {
           toast.warning(
-            'Clôture validée !',
-            `Clôture enregistrée (${fmt(finalSoldeTheoriqueEsp)} Espèces | ${fmt(finalSoldeTheoriqueMomo)} MoMo). Aucun destinataire email actif n'est configuré pour ce secteur et ce site.`
+            'Clôture validée',
+            "Caisse clôturée avec succès. Aucun destinataire e-mail actif n'est configuré pour ce secteur."
           )
         } else {
           toast.info(
@@ -2026,23 +2026,50 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
 
           void envoyerRapportCaisseMail(mailPayload)
             .then((res) => {
-              const sentRecipients = res.recipients || recipientEmails
+              if (res.noneConfigured) {
+                setClosuresHistory((prev) =>
+                  prev.map((c) =>
+                    c.id === closureRefId
+                      ? { ...c, email_status: 'AUCUN_DESTINATAIRE', emailed_to: [], email_error: res.message }
+                      : c
+                  )
+                )
+                toast.warning(
+                  'Clôture validée',
+                  "Caisse clôturée avec succès. Aucun destinataire e-mail actif n'est configuré pour ce secteur."
+                )
+                return
+              }
+
+              const sentRecipients = res.sentRecipients || res.recipients || recipientEmails
+              const isPartial = Boolean(res.partial || (res.failedRecipients && res.failedRecipients.length > 0))
+              const nextStatus = isPartial ? 'ECHEC' : 'ENVOYE'
+              const failDetail = isPartial ? res.failedRecipients?.map((f) => `${f.email}: ${f.error}`).join(' | ') : undefined
+
               setClosuresHistory((prev) =>
                 prev.map((c) =>
                   c.id === closureRefId
-                    ? { ...c, email_status: 'ENVOYE', emailed_to: sentRecipients, email_error: undefined }
+                    ? { ...c, email_status: nextStatus, emailed_to: sentRecipients, email_error: failDetail }
                     : c
                 )
               )
               setActiveReportClosure((prev) =>
                 prev && (prev.id === closureRefId || prev.closed_at === closedAt)
-                  ? { ...prev, email_status: 'ENVOYE', emailed_to: sentRecipients, email_error: undefined }
+                  ? { ...prev, email_status: nextStatus, emailed_to: sentRecipients, email_error: failDetail }
                   : prev
               )
-              toast.success(
-                'Rapport envoyé avec succès !',
-                `PDF transmis à ${sentRecipients.length} destinataire(s) (${sentRecipients.join(', ')}).`
-              )
+
+              if (isPartial) {
+                toast.warning(
+                  'Clôture validée',
+                  "Caisse clôturée avec succès. Certains rapports n'ont pas pu être transmis. Consultez l'historique pour connaître les détails."
+                )
+              } else {
+                toast.success(
+                  'Rapport envoyé avec succès !',
+                  'Caisse clôturée avec succès. Rapport transmis à tous les destinataires.'
+                )
+              }
             })
             .catch((mailErr: any) => {
               const errMsg = mailErr?.message || 'Erreur de connexion au serveur email'
@@ -2059,9 +2086,9 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
                   ? { ...prev, email_status: 'ECHEC', email_error: errMsg }
                   : prev
               )
-              toast.error(
-                'Échec d\'envoi du rapport par email',
-                `Clôture validée, mais l'envoi email a échoué : ${errMsg}. Cliquez sur « Renvoyer » dans l'historique pour réessayer sans recréer de clôture.`
+              toast.warning(
+                'Clôture validée',
+                `Caisse clôturée avec succès. Certains rapports n'ont pas pu être transmis (${errMsg}). Consultez l'historique pour réessayer sans recréer de clôture.`
               )
             })
         }
@@ -2345,12 +2372,28 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
         }
       })
 
-      const updatedEmails = Array.from(new Set(res.recipients || allEmails))
+      if (res.noneConfigured) {
+        const noDestMsg = "Caisse clôturée avec succès. Aucun destinataire e-mail actif n'est configuré pour ce secteur."
+        const updatedNoDest: CashClosure = {
+          ...targetClosure,
+          emailed_to: [],
+          email_status: 'AUCUN_DESTINATAIRE',
+          email_error: noDestMsg,
+        }
+        setActiveReportClosure(updatedNoDest)
+        setClosuresHistory((prev) => prev.map((c) => (c.id === targetClosure.id ? updatedNoDest : c)))
+        toast.warning('Aucun destinataire actif', noDestMsg)
+        return
+      }
+
+      const updatedEmails = Array.from(new Set(res.sentRecipients || res.recipients || allEmails))
+      const isPartial = Boolean(res.partial || (res.failedRecipients && res.failedRecipients.length > 0))
+      const failDetail = isPartial ? res.failedRecipients?.map((f) => `${f.email}: ${f.error}`).join(' | ') : undefined
       const updated: CashClosure = {
         ...targetClosure,
         emailed_to: updatedEmails,
-        email_status: 'ENVOYE',
-        email_error: undefined,
+        email_status: isPartial ? 'ECHEC' : 'ENVOYE',
+        email_error: failDetail,
         reportSnapshot: { donneesPDF, metadata: finalMetadata },
       }
       saveClosureReportSnapshot(currentCompanyId, currentSectorSlug, targetClosure.id, {
@@ -2363,10 +2406,17 @@ export const CaissePage: React.FC<CaissePageProps> = ({ sector_key, sectorKey })
       )
       setCustomReportEmail('')
 
-      toast.success(
-        'Rapport envoyé avec succès !',
-        `Rapport envoyé à ${updatedEmails.length} destinataire(s) (${updatedEmails.join(', ')}) via ${res.providerLabel || 'SMTP'}.`
-      )
+      if (isPartial) {
+        toast.warning(
+          'Envoi partiel',
+          "Certains rapports n'ont pas pu être transmis. Consultez l'historique pour connaître les détails."
+        )
+      } else {
+        toast.success(
+          'Rapport envoyé avec succès !',
+          `Rapport transmis à tous les destinataires (${updatedEmails.join(', ')}) via ${res.providerLabel || 'SMTP'}.`
+        )
+      }
     } catch (err: any) {
       const errMsg = err?.message || 'Échec de l\'envoi du rapport par email.'
       console.error('Erreur envoi rapport email:', err)

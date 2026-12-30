@@ -599,7 +599,21 @@ export async function envoyerRapportCaisseMail(params: {
     top5Produits?: Array<{ nom: string; quantite?: number; qte?: number; totalVentes?: number; montant?: number }>
     [key: string]: any
   }
-}): Promise<{ success: boolean; message: string; recipients: string[]; queued?: boolean; providerLabel?: string; messageId?: string; logId?: string }> {
+}): Promise<{
+  success: boolean
+  message: string
+  recipients: string[]
+  sentRecipients?: string[]
+  failedRecipients?: Array<{ email: string; error: string; diagnostic?: string }>
+  partial?: boolean
+  noneConfigured?: boolean
+  status?: 'all_sent' | 'partial' | 'none_configured' | 'failed'
+  queued?: boolean
+  providerLabel?: string
+  messageId?: string
+  logId?: string
+  error?: string
+}> {
   const { companyId, secteurId, sectorSlug, siteId, caisseId, clotureId, forceResend, date, heure, pdfBase64, emails, metadata } = params
 
   const cleanPdf = (pdfBase64 || '').replace(/^data:[^;]+;base64,/, '').trim()
@@ -648,18 +662,40 @@ export async function envoyerRapportCaisseMail(params: {
       throw new Error(cleanMsg || 'Erreur serveur HTTP ' + response.status)
     }
 
-    if (!response.ok || !result.success) {
+    if (!response.ok) {
+      const diagPart = result?.diagnostic && result.diagnostic !== result?.error ? ` — ${result.diagnostic}` : ''
+      throw new Error((result.error || result.message || `Erreur serveur (${response.status})`) + diagPart)
+    }
+
+    if (result.noneConfigured || result.status === 'none_configured') {
+      return {
+        success: false,
+        noneConfigured: true,
+        status: 'none_configured',
+        message: result.error || "Caisse clôturée avec succès. Aucun destinataire e-mail actif n'est configuré pour ce secteur.",
+        recipients: [],
+        sentRecipients: [],
+        failedRecipients: [],
+      }
+    }
+
+    if (!result.success) {
       const diagPart = result?.diagnostic && result.diagnostic !== result?.error ? ` — ${result.diagnostic}` : ''
       throw new Error((result.error || result.message || `Erreur serveur (${response.status})`) + diagPart)
     }
 
     return {
       success: true,
-      message: result.message || 'Rapport transmis avec succès !',
-      recipients: result.recipients || emails || [],
+      partial: Boolean(result.partial || result.status === 'partial'),
+      status: result.status || (result.partial ? 'partial' : 'all_sent'),
+      message: result.message || 'Caisse clôturée avec succès. Rapport transmis à tous les destinataires.',
+      recipients: result.sentRecipients || result.recipients || emails || [],
+      sentRecipients: result.sentRecipients || result.recipients || [],
+      failedRecipients: result.failedRecipients || [],
       providerLabel: result.providerLabel,
       messageId: result.messageId,
       logId: result.logId,
+      error: result.error,
     }
   } catch (err: any) {
     if (err?.name === 'AbortError') {
