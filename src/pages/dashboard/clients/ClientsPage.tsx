@@ -95,6 +95,8 @@ export interface CreditPurchase {
   id: string
   reference: string
   date: string
+  montant_ttc?: number
+  paiement_immediat?: number
   montant_initial: number
   montant_rembourse: number
   solde_restant: number
@@ -128,15 +130,19 @@ export function computeFifoCreditPurchases(
   )
 
   // 2. Extraire et dédoublonner les achats à crédit depuis sales_orders
-  const salesMap = new Map<string, { id: string; reference: string; date: string; montant_initial: number; is_initial: boolean }>()
+  const salesMap = new Map<string, { id: string; reference: string; date: string; montant_ttc: number; paiement_immediat: number; montant_initial: number; is_initial: boolean }>()
   for (const s of rawSales || []) {
     if (s && s.id && !salesMap.has(s.id)) {
-      const creditAmt = Number(s.credit_amount) || (s.payment_status === 'credit' ? Number(s.total_amount) || 0 : 0)
+      const totalTtc = Number(s.total_amount) || 0
+      const creditAmt = Number(s.credit_amount) || (s.payment_status === 'credit' ? totalTtc : 0)
       if (creditAmt > 0) {
+        const immediatePaid = Math.max(0, Math.round((totalTtc - creditAmt) * 100) / 100)
         salesMap.set(s.id, {
           id: s.id,
           reference: s.order_number || `FAC-${s.id.slice(0, 8).toUpperCase()}`,
           date: s.order_date ? `${s.order_date}T08:00:00Z` : (s.created_at || new Date().toISOString()),
+          montant_ttc: totalTtc > 0 ? totalTtc : creditAmt,
+          paiement_immediat: s.paid_amount !== undefined && s.paid_amount !== null ? Math.max(0, Number(s.paid_amount) || 0) : immediatePaid,
           montant_initial: creditAmt,
           is_initial: false
         })
@@ -161,6 +167,8 @@ export function computeFifoCreditPurchases(
       id: oldestDebt?.id || 'dette-initiale',
       reference: 'ARRIERE-INITIAL',
       date: initialDate,
+      montant_ttc: diff,
+      paiement_immediat: 0,
       montant_initial: diff,
       is_initial: true
     })
@@ -169,6 +177,8 @@ export function computeFifoCreditPurchases(
       id: 'dette-initiale',
       reference: 'ARRIERE-INITIAL',
       date: new Date().toISOString(),
+      montant_ttc: totalDetteTarget,
+      paiement_immediat: 0,
       montant_initial: totalDetteTarget,
       is_initial: true
     })
@@ -503,6 +513,9 @@ const ClientsPage: React.FC = () => {
   // Encaisser créance modal state
   const [showPaymentModal, setShowPaymentModal] = useState(false)
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null)
+  const [returnToDetailsCustomer, setReturnToDetailsCustomer] = useState<Customer | null>(null)
+  const [selectedClientFilter, setSelectedClientFilter] = useState<string>('ALL')
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'UNPAID' | 'PARTIAL' | 'PAID'>('ALL')
   const [paymentAmount, setPaymentAmount] = useState<number>(0)
   const [paymentMode, setPaymentMode] = useState<string>('Espèces')
   const [paymentDate, setPaymentDate] = useState<string>(getBeninNowInput())
@@ -886,20 +899,111 @@ const ClientsPage: React.FC = () => {
     return computeFifoCreditPurchases(custInfo, rawSales, custInfo.debts, custInfo.payments)
   }, [getCustomerDetteInfo, creditSalesByClient])
 
-  const filtered = customers.filter((c) => {
-    const matchSearch =
-      !search ||
-      c.name.toLowerCase().includes(search.toLowerCase()) ||
-      c.phone.includes(search) ||
-      c.code.toLowerCase().includes(search.toLowerCase())
-    if (filterDebtorsOnly) {
-      return matchSearch && getCustomerDetteInfo(c).soldeDu > 0
-    }
-    return matchSearch
-  })
+  const getCustomerStatusInfo = useCallback((cust: Customer) => {
+    const info = getCustomerDetteInfo(cust)
+    const purchases = getClientCreditPurchases(cust)
+    const openInvoicesCount = purchases.filter((p) => p.solde_restant > 0).length
+    const lastDate = purchases.length > 0
+      ? purchases[purchases.length - 1].date
+      : (info.debts[0]?.created_at || '')
 
-  const totalDebt = customers.reduce((sum, c) => sum + getCustomerDetteInfo(c).soldeDu, 0)
-  const debtorsCount = customers.filter((c) => getCustomerDetteInfo(c).soldeDu > 0).length
+    let statusKey: 'UNPAID' | 'PARTIAL' | 'PAID' = 'PAID'
+    let statusLabel = 'Soldé'
+    if (info.soldeDu > 0) {
+      if (info.totalRembourse > 0) {
+        statusKey = 'PARTIAL'
+        statusLabel = 'Partiellement payé'
+      } else {
+        statusKey = 'UNPAID'
+        statusLabel = 'Non payé'
+      }
+    }
+
+    return {
+      ...info,
+      purchases,
+      openInvoicesCount,
+      lastDate,
+      statusKey,
+      statusLabel,
+    }
+  }, [getCustomerDetteInfo, getClientCreditPurchases])
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return customers.filter((c) => {
+      if (selectedClientFilter !== 'ALL' && c.id !== selectedClientFilter) return false
+      const st = getCustomerStatusInfo(c)
+
+      if (filterDebtorsOnly && st.soldeDu <= 0) return false
+      if (statusFilter !== 'ALL' && st.statusKey !== statusFilter) return false
+
+      if (!q) return true
+      const matchBasic =
+        c.name.toLowerCase().includes(q) ||
+        (c.phone || '').toLowerCase().includes(q) ||
+        (c.code || '').toLowerCase().includes(q)
+      if (matchBasic) return true
+
+      const matchInvoice = st.purchases.some((p) =>
+        (p.reference || '').toLowerCase().includes(q)
+      )
+      if (matchInvoice) return true
+
+      const matchPayRef = st.payments.some((p) =>
+        (p.reference || '').toLowerCase().includes(q) ||
+        (p.notes || '').toLowerCase().includes(q)
+      )
+      return matchPayRef
+    })
+  }, [customers, search, selectedClientFilter, filterDebtorsOnly, statusFilter, getCustomerStatusInfo])
+
+  const kpiSummary = useMemo(() => {
+    let debtorsCount = 0
+    let totalFacture = 0
+    let totalRembourse = 0
+    let totalDebt = 0
+    for (const c of filtered) {
+      const info = getCustomerDetteInfo(c)
+      totalFacture += info.totalDette
+      totalRembourse += info.totalRembourse
+      totalDebt += info.soldeDu
+      if (info.soldeDu > 0) debtorsCount += 1
+    }
+    return { debtorsCount, totalFacture, totalRembourse, totalDebt }
+  }, [filtered, getCustomerDetteInfo])
+
+  const totalDebt = kpiSummary.totalDebt
+  const debtorsCount = kpiSummary.debtorsCount
+
+  const handleExportCsv = () => {
+    const header = ['Client', 'Code', 'Téléphone', 'Dernière Date', 'Créances Ouvertes', 'Total Facturé (FCFA)', 'Total Remboursé (FCFA)', 'Solde Dû (FCFA)', 'Statut']
+    const rows = filtered.map((c) => {
+      const st = getCustomerStatusInfo(c)
+      return [
+        `"${(c.name || '').replace(/"/g, '""')}"`,
+        `"${c.code || ''}"`,
+        `"${c.phone || ''}"`,
+        st.lastDate ? formatBeninDate(st.lastDate) : '-',
+        st.openInvoicesCount,
+        Math.round(st.totalDette),
+        Math.round(st.totalRembourse),
+        Math.round(st.soldeDu),
+        `"${st.statusLabel}"`,
+      ].join(';')
+    })
+    const csv = ['\uFEFF' + header.join(';'), ...rows].join('\n')
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `creances_clients_${currentSectorSlug}_${new Date().toISOString().slice(0, 10)}.csv`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+    toast.success('Export CSV généré', `${filtered.length} client(s) exporté(s).`)
+  }
 
   // Création Client avec validation stricte
   const handleSave = async (e: React.FormEvent) => {
@@ -1104,8 +1208,14 @@ const ClientsPage: React.FC = () => {
     }
   }
 
-  // Ouvrir modal de remboursement
+  // Ouvrir modal de remboursement (sans jamais masquer la fenêtre derrière la fiche client)
   const openPaymentModal = (cust: Customer) => {
+    if (activeDetailsCustomer) {
+      setReturnToDetailsCustomer(activeDetailsCustomer)
+      setActiveDetailsCustomer(null)
+    } else {
+      setReturnToDetailsCustomer(null)
+    }
     setSelectedCustomer(cust)
     const { soldeDu } = getCustomerDetteInfo(cust)
     setPaymentAmount(soldeDu || cust.current_debt || 0)
@@ -1114,6 +1224,14 @@ const ClientsPage: React.FC = () => {
     setPaymentReference('')
     setPaymentNotes('')
     setShowPaymentModal(true)
+  }
+
+  const closePaymentModal = () => {
+    setShowPaymentModal(false)
+    if (returnToDetailsCustomer) {
+      setActiveDetailsCustomer(returnToDetailsCustomer)
+      setReturnToDetailsCustomer(null)
+    }
   }
 
   // Valider le remboursement (Transaction complète : caisse, client_debts, debt_payments, cash_sessions)
@@ -1368,6 +1486,10 @@ const ClientsPage: React.FC = () => {
       })
 
       setShowPaymentModal(false)
+      if (returnToDetailsCustomer) {
+        setActiveDetailsCustomer(returnToDetailsCustomer)
+        setReturnToDetailsCustomer(null)
+      }
       toast.success('Règlement enregistré avec succès', `${fmt(paymentAmount)} reçus en ${normalizedMethod}. Caisse mise à jour.`)
       await loadCustomers()
     } catch (err: any) {
@@ -1413,74 +1535,163 @@ const ClientsPage: React.FC = () => {
         </div>
       </div>
 
-      {/* KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div className="flex items-center gap-3 mb-2">
-            <div className="w-10 h-10 bg-emerald-50 rounded-xl flex items-center justify-center">
-              <Users className="w-5 h-5 text-emerald-600" />
+      {/* A. Première zone : 4 Indicateurs Financiers Horizontaux */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white rounded-2xl border border-emerald-100 p-5 shadow-sm flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Clients Débiteurs</span>
+            <div className="w-9 h-9 bg-emerald-50 border border-emerald-100 rounded-xl flex items-center justify-center shrink-0">
+              <Users className="w-4 h-4 text-emerald-700" />
             </div>
-            <span className="text-sm font-medium text-slate-500">Total Clients Référencés</span>
           </div>
-          <p className="text-2xl font-black text-slate-800">{customers.length}</p>
+          <p className="text-2xl font-black text-slate-900 font-mono">{debtorsCount}</p>
+          <p className="text-[11px] text-slate-500 mt-1">Sur {filtered.length} client(s) affiché(s)</p>
         </div>
 
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div className="flex items-center gap-3 mb-2">
-            <div className="w-10 h-10 bg-red-50 rounded-xl flex items-center justify-center">
-              <AlertCircle className="w-5 h-5 text-red-600" />
+        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Total Facturé</span>
+            <div className="w-9 h-9 bg-slate-100 border border-slate-200 rounded-xl flex items-center justify-center shrink-0">
+              <FileText className="w-4 h-4 text-slate-700" />
             </div>
-            <span className="text-sm font-medium text-slate-500">Créances Totales Dues</span>
           </div>
-          <p className="text-2xl font-black text-red-600">{fmt(totalDebt)}</p>
+          <p className="text-2xl font-black text-slate-900 font-mono">{fmt(kpiSummary.totalFacture)}</p>
+          <p className="text-[11px] text-slate-500 mt-1">Cumul TTC suivi en créance</p>
         </div>
 
-        <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm">
-          <div className="flex items-center gap-3 mb-2">
-            <div className="w-10 h-10 bg-amber-50 rounded-xl flex items-center justify-center">
-              <ArrowDownCircle className="w-5 h-5 text-amber-600" />
+        <div className="bg-emerald-50/60 rounded-2xl border border-emerald-200 p-5 shadow-sm flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <span className="text-xs font-bold uppercase tracking-wider text-emerald-800">Total Remboursé</span>
+            <div className="w-9 h-9 bg-emerald-100 border border-emerald-200 rounded-xl flex items-center justify-center shrink-0">
+              <CheckCircle2 className="w-4 h-4 text-emerald-700" />
             </div>
-            <span className="text-sm font-medium text-slate-500">Clients Débiteurs</span>
           </div>
-          <p className="text-2xl font-black text-amber-600">{debtorsCount} compte(s) en attente</p>
+          <p className="text-2xl font-black text-emerald-700 font-mono">{fmt(kpiSummary.totalRembourse)}</p>
+          <p className="text-[11px] text-emerald-700/80 mt-1">Règlements effectivement encaissés</p>
+        </div>
+
+        <div className="bg-rose-50/70 rounded-2xl border border-rose-200 p-5 shadow-sm flex flex-col justify-between">
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <span className="text-xs font-bold uppercase tracking-wider text-rose-800">Créance Finale / Total Dû</span>
+            <div className="w-9 h-9 bg-rose-100 border border-rose-200 rounded-xl flex items-center justify-center shrink-0">
+              <AlertCircle className="w-4 h-4 text-rose-700" />
+            </div>
+          </div>
+          <p className="text-2xl font-black text-rose-700 font-mono">{fmt(totalDebt)}</p>
+          <p className="text-[11px] text-rose-700/80 mt-1">Solde restant effectivement à payer</p>
         </div>
       </div>
 
-      {/* Search & Filters */}
-      <div className="flex flex-col sm:flex-row items-center gap-3">
-        <div className="relative flex-1 w-full">
-          <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Rechercher par nom, téléphone ou code client..."
-            className="w-full pl-10 pr-4 py-2.5 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
-          />
+      {/* B. Deuxième zone : Barre de Recherche et Filtres */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-3">
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
+          <div className="md:col-span-5 relative">
+            <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Rechercher par nom, code client, n° facture ou référence..."
+              className="w-full pl-10 pr-4 py-2.5 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600"
+            />
+          </div>
+
+          <div className="md:col-span-3">
+            <select
+              value={selectedClientFilter}
+              onChange={(e) => setSelectedClientFilter(e.target.value)}
+              className="w-full px-3 py-2.5 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600"
+            >
+              <option value="ALL">Tous les clients ({customers.length})</option>
+              {customers.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({c.code})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="md:col-span-2">
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value as any)}
+              className="w-full px-3 py-2.5 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600"
+            >
+              <option value="ALL">Statut : Tous</option>
+              <option value="UNPAID">Non payé</option>
+              <option value="PARTIAL">Partiellement payé</option>
+              <option value="PAID">Soldé</option>
+            </select>
+          </div>
+
+          <div className="md:col-span-2 flex items-center gap-2 justify-end">
+            <button
+              type="button"
+              onClick={loadCustomers}
+              className="flex-1 md:flex-none px-3.5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition shadow-sm flex items-center justify-center gap-1.5"
+            >
+              <Search className="w-3.5 h-3.5" /> Rechercher
+            </button>
+          </div>
         </div>
 
-        <div className="flex items-center gap-2 w-full sm:w-auto">
-          <button
-            onClick={() => setFilterDebtorsOnly(!filterDebtorsOnly)}
-            className={`px-3 py-2.5 rounded-xl text-xs font-semibold border transition ${
-              filterDebtorsOnly
-                ? 'bg-red-50 border-red-200 text-red-700 font-bold'
-                : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
-            }`}
-          >
-            {filterDebtorsOnly ? '⚠️ Débiteurs uniquement' : 'Tous les clients'}
-          </button>
-          <button
-            onClick={loadCustomers}
-            title="Rafraîchir"
-            className="p-2.5 bg-white border border-slate-200 rounded-xl text-slate-500 hover:bg-slate-50"
-          >
-            <RefreshCw className={clsx('w-4 h-4', loading && 'animate-spin')} />
-          </button>
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setFilterDebtorsOnly(!filterDebtorsOnly)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                filterDebtorsOnly
+                  ? 'bg-rose-50 border-rose-200 text-rose-700'
+                  : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-emerald-50 hover:text-emerald-800 hover:border-emerald-200'
+              }`}
+            >
+              {filterDebtorsOnly ? 'Débiteurs uniquement (actif)' : 'Filtrer : Débiteurs uniquement'}
+            </button>
+            {(selectedClientFilter !== 'ALL' || statusFilter !== 'ALL' || search.trim() || filterDebtorsOnly) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedClientFilter('ALL')
+                  setStatusFilter('ALL')
+                  setSearch('')
+                  setFilterDebtorsOnly(false)
+                }}
+                className="px-3 py-1.5 rounded-xl text-xs font-semibold text-slate-500 hover:text-slate-800 hover:bg-slate-100 transition"
+              >
+                Réinitialiser filtres
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              className="px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-bold transition flex items-center gap-1.5"
+            >
+              <FileText className="w-3.5 h-3.5" /> Export CSV
+            </button>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-xl text-xs font-bold transition flex items-center gap-1.5"
+            >
+              <Printer className="w-3.5 h-3.5" /> Imprimer
+            </button>
+            <button
+              type="button"
+              onClick={loadCustomers}
+              title="Actualiser"
+              className="px-3 py-1.5 bg-white hover:bg-emerald-50 text-slate-600 hover:text-emerald-700 border border-slate-200 hover:border-emerald-200 rounded-xl text-xs font-bold transition flex items-center gap-1.5"
+            >
+              <RefreshCw className={clsx('w-3.5 h-3.5', loading && 'animate-spin text-emerald-600')} /> Actualiser
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* Table des Clients : Client | Total Facturé | Total Remboursé | Solde Dû | Crédit Autorisé | Actions */}
+      {/* C. Troisième zone : Tableau Général des Clients Débiteurs */}
       <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm">
         {loading ? (
           <div className="p-8 space-y-3">
@@ -1492,131 +1703,180 @@ const ClientsPage: React.FC = () => {
           <div className="p-12 text-center">
             <Users className="w-12 h-12 text-slate-300 mx-auto mb-3" />
             <p className="text-slate-600 font-semibold">Aucun client trouvé</p>
-            <p className="text-slate-400 text-sm">Créez vos clients ou utilisez le client comptoir par défaut.</p>
+            <p className="text-slate-400 text-sm">Ajustez vos filtres ou créez un nouveau client.</p>
           </div>
         ) : (
           <>
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs text-slate-600">
-              <thead className="bg-slate-50 border-b border-slate-200 font-bold text-slate-700 uppercase">
-                <tr>
-                  <th className="px-5 py-3.5">Client</th>
-                  <th className="px-5 py-3.5 text-right">TOTAL DETTE</th>
-                  <th className="px-5 py-3.5 text-right">TOTAL REMBOURSÉ</th>
-                  <th className="px-5 py-3.5 text-right">SOLDE DÛ</th>
-                  <th className="px-5 py-3.5 text-center">ACTIONS</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 font-sans">
-                {filtered.map((item) => {
-                  const { totalDette, totalRembourse, soldeDu } = getCustomerDetteInfo(item)
+              <table className="w-full text-left text-xs text-slate-700">
+                <thead className="bg-emerald-900 text-white border-b border-emerald-800 font-bold uppercase tracking-wider text-[11px]">
+                  <tr>
+                    <th className="px-4 py-3.5">Client</th>
+                    <th className="px-3 py-3.5 whitespace-nowrap">Dernière Date</th>
+                    <th className="px-3 py-3.5 text-center whitespace-nowrap">Créances</th>
+                    <th className="px-4 py-3.5 text-right whitespace-nowrap">Total Facturé</th>
+                    <th className="px-4 py-3.5 text-right whitespace-nowrap">Total Remboursé</th>
+                    <th className="px-4 py-3.5 text-right whitespace-nowrap">Solde Dû</th>
+                    <th className="px-3 py-3.5 text-center whitespace-nowrap">Statut</th>
+                    <th className="px-4 py-3.5 text-center whitespace-nowrap">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 font-sans">
+                  {filtered.map((item, idx) => {
+                    const st = getCustomerStatusInfo(item)
+                    const { totalDette, totalRembourse, soldeDu } = st
 
-                  return (
-                    <tr key={item.id} className="hover:bg-slate-50/80 transition">
-                      <td className="px-5 py-3.5">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <p className="font-bold text-slate-900 text-sm">{item.name}</p>
-                          {item.discount_eligible && (item.discount_rate || 0) > 0 && (
-                            <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
-                              Remise {item.discount_rate}%
+                    return (
+                      <tr
+                        key={item.id}
+                        className={clsx(
+                          'transition hover:bg-emerald-50/50',
+                          idx % 2 === 1 ? 'bg-slate-50/50' : 'bg-white'
+                        )}
+                      >
+                        <td className="px-4 py-3.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <p className="font-bold text-slate-900 text-sm">{item.name}</p>
+                            {item.discount_eligible && (item.discount_rate || 0) > 0 && (
+                              <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
+                                Remise {item.discount_rate}%
+                              </span>
+                            )}
+                            {item.credit_authorized ? (
+                              <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                Plafond: {fmt(item.credit_limit)}
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded-md text-[10px] font-medium bg-slate-100 text-slate-500 border border-slate-200">
+                                Sans crédit
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 mt-0.5 text-slate-500 flex-wrap">
+                            <span className="font-mono text-[11px] font-semibold text-emerald-700">{item.code}</span>
+                            <span>•</span>
+                            <span className="flex items-center gap-1 font-sans text-xs text-slate-600">
+                              <Phone className="w-3 h-3 text-slate-400" /> {item.phone}
                             </span>
-                          )}
-                          {item.credit_authorized ? (
-                            <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                              Crédit max: {fmt(item.credit_limit)}
+                            {item.city && (
+                              <>
+                                <span>•</span>
+                                <span className="text-[11px] text-slate-400">{item.city}</span>
+                              </>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-3 py-3.5 text-slate-600 whitespace-nowrap font-medium">
+                          {st.lastDate ? formatBeninDate(st.lastDate) : '-'}
+                        </td>
+                        <td className="px-3 py-3.5 text-center whitespace-nowrap">
+                          <span className={clsx(
+                            'inline-flex items-center justify-center min-w-[26px] h-6 px-2 rounded-full font-mono text-[11px] font-bold',
+                            st.openInvoicesCount > 0 ? 'bg-amber-50 text-amber-800 border border-amber-200' : 'bg-slate-100 text-slate-500'
+                          )}>
+                            {st.openInvoicesCount}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3.5 text-right font-mono font-semibold text-slate-800 text-sm whitespace-nowrap">
+                          {fmt(totalDette)}
+                        </td>
+                        <td className="px-4 py-3.5 text-right font-mono font-semibold text-emerald-700 text-sm whitespace-nowrap">
+                          {fmt(totalRembourse)}
+                        </td>
+                        <td className="px-4 py-3.5 text-right font-mono font-bold text-sm whitespace-nowrap">
+                          {soldeDu > 0 ? (
+                            <span className="text-rose-700 bg-rose-50 px-2.5 py-1 rounded-lg border border-rose-200">
+                              {fmt(soldeDu)}
                             </span>
                           ) : (
-                            <span className="px-2 py-0.5 rounded-md text-[10px] font-medium bg-slate-100 text-slate-500 border border-slate-200">
-                              Sans crédit
-                            </span>
+                            <span className="text-emerald-700 font-semibold">0 FCFA</span>
                           )}
-                        </div>
-                        <div className="flex items-center gap-2 mt-0.5 text-slate-500 flex-wrap">
-                          <span className="font-mono text-[11px] text-slate-400">{item.code}</span>
-                          <span>•</span>
-                          <span className="flex items-center gap-1 font-sans text-xs text-slate-600">
-                            <Phone className="w-3 h-3 text-slate-400" /> {item.phone}
+                        </td>
+                        <td className="px-3 py-3.5 text-center whitespace-nowrap">
+                          <span className={clsx(
+                            'inline-flex items-center px-2.5 py-1 rounded-full text-[10px] font-bold border',
+                            st.statusKey === 'PAID'
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : st.statusKey === 'PARTIAL'
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : 'bg-rose-50 text-rose-800 border-rose-200'
+                          )}>
+                            {st.statusLabel}
                           </span>
-                          {item.ifu_number && (
-                            <>
-                              <span>•</span>
-                              <span className="font-mono text-[11px] text-slate-500">IFU: {item.ifu_number}</span>
-                            </>
-                          )}
-                          {item.city && (
-                            <>
-                              <span>•</span>
-                              <span className="text-[11px] text-slate-400">{item.city}</span>
-                            </>
-                          )}
-                        </div>
-                      </td>
-                      <td className="px-5 py-3.5 text-right font-mono font-medium text-slate-800 text-sm">
-                        {fmt(totalDette)}
-                      </td>
-                      <td className="px-5 py-3.5 text-right font-mono font-medium text-emerald-700 text-sm">
-                        {fmt(totalRembourse)}
-                      </td>
-                      <td className="px-5 py-3.5 text-right font-mono font-bold text-sm">
-                        {soldeDu > 0 ? (
-                          <span className="text-rose-600 bg-rose-50 px-2.5 py-1 rounded-lg border border-rose-200">
-                            {fmt(soldeDu)}
-                          </span>
-                        ) : (
-                          <span className="text-emerald-600 font-semibold">0 FCFA</span>
-                        )}
-                      </td>
-                      <td className="px-5 py-3.5 text-center">
-                        <div className="flex items-center justify-center gap-2">
-                          <button
-                            onClick={() => setActiveDetailsCustomer(item)}
-                            title="Fiche client & historique des remboursements"
-                            className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition flex items-center gap-1 shadow-sm"
-                          >
-                            <FileText className="w-3.5 h-3.5 text-slate-500" /> Détails
-                          </button>
-                          {(currentSectorSlug === 'brasserie' || currentSectorSlug === 'brasserie-depot-boissons') && (
+                        </td>
+                        <td className="px-4 py-3.5 text-center whitespace-nowrap">
+                          <div className="flex items-center justify-center gap-1.5">
                             <button
-                              onClick={() => openCustomPricesModal(item)}
-                              title="Gérer les prix personnalisés pour ce client"
-                              className="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200/80 rounded-xl text-xs font-bold transition flex items-center gap-1 shadow-sm"
+                              onClick={() => setActiveDetailsCustomer(item)}
+                              title="Fiche client & historique des remboursements"
+                              className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-bold transition flex items-center gap-1 shadow-sm"
                             >
-                              <Tag className="w-3.5 h-3.5 text-amber-600" /> Prix perso
+                              <FileText className="w-3.5 h-3.5 text-emerald-700" /> Détails
                             </button>
-                          )}
-                          {soldeDu > 0 && (
-                            <>
+                            {(currentSectorSlug === 'brasserie' || currentSectorSlug === 'brasserie-depot-boissons') && (
                               <button
-                                onClick={() => openPaymentModal(item)}
-                                title="Enregistrer un remboursement qui diminue la dette et entre dans la caisse"
-                                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1 shadow-sm transition"
+                                onClick={() => openCustomPricesModal(item)}
+                                title="Gérer les prix personnalisés pour ce client"
+                                className="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200/80 rounded-xl text-xs font-bold transition flex items-center gap-1 shadow-sm"
                               >
-                                <DollarSign className="w-3.5 h-3.5" /> Remboursement
+                                <Tag className="w-3.5 h-3.5 text-amber-600" /> Prix perso
                               </button>
-                              <button
-                                onClick={() => handleWhatsAppReminder(item)}
-                                title="Relance WhatsApp avec solde restant dû"
-                                className="p-1.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded-xl transition shadow-sm"
-                              >
-                                <MessageCircle className="w-3.5 h-3.5" />
-                              </button>
-                            </>
-                          )}
-                          <button
-                            onClick={() => handleOpenDeleteModal(item)}
-                            title="Supprimer ce client"
-                            className="p-1.5 bg-slate-100 hover:bg-rose-50 text-slate-400 hover:text-rose-600 rounded-xl transition shadow-sm border border-slate-200 hover:border-rose-200"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
-          </div>
+                            )}
+                            {soldeDu > 0 && (
+                              <>
+                                <button
+                                  onClick={() => openPaymentModal(item)}
+                                  title="Enregistrer un remboursement qui diminue la dette et entre dans la caisse"
+                                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1 shadow-sm transition"
+                                >
+                                  <DollarSign className="w-3.5 h-3.5" /> Rembourser
+                                </button>
+                                <button
+                                  onClick={() => handleWhatsAppReminder(item)}
+                                  title="Relance WhatsApp avec solde restant dû"
+                                  className="p-1.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded-xl transition shadow-sm"
+                                >
+                                  <MessageCircle className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            )}
+                            <button
+                              onClick={() => handleOpenDeleteModal(item)}
+                              title="Supprimer ce client"
+                              className="p-1.5 bg-slate-100 hover:bg-rose-50 text-slate-400 hover:text-rose-600 rounded-xl transition shadow-sm border border-slate-200 hover:border-rose-200"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+                <tfoot className="bg-emerald-50/90 border-t-2 border-emerald-200 text-slate-900 font-bold text-xs">
+                  <tr>
+                    <td colSpan={2} className="px-4 py-3.5 uppercase font-black text-emerald-950">
+                      TOTAL GÉNÉRAL ({filtered.length} client{filtered.length > 1 ? 's' : ''})
+                    </td>
+                    <td className="px-3 py-3.5 text-center font-mono font-black text-amber-800">
+                      {filtered.reduce((s, c) => s + getCustomerStatusInfo(c).openInvoicesCount, 0)}
+                    </td>
+                    <td className="px-4 py-3.5 text-right font-mono font-black text-slate-900 whitespace-nowrap">
+                      {fmt(kpiSummary.totalFacture)}
+                    </td>
+                    <td className="px-4 py-3.5 text-right font-mono font-black text-emerald-700 whitespace-nowrap">
+                      {fmt(kpiSummary.totalRembourse)}
+                    </td>
+                    <td className="px-4 py-3.5 text-right font-mono font-black text-rose-700 whitespace-nowrap">
+                      {fmt(kpiSummary.totalDebt)}
+                    </td>
+                    <td colSpan={2} className="px-4 py-3.5 text-center text-[11px] text-emerald-900 font-semibold">
+                      {debtorsCount} débiteur(s) actif(s)
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
 
           {/* Contrôles de Pagination Serveur (Norme Performance 20/page) */}
           <div className="flex flex-col sm:flex-row items-center justify-between gap-3 px-6 py-4 border-t border-slate-100 bg-slate-50/50">
@@ -1988,7 +2248,7 @@ const ClientsPage: React.FC = () => {
 
       {/* MODAL 2: Ajouter dette initiale (Règle 19) */}
       {showInitialDebtModal && (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 bg-black/55 z-[70] flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl shadow-xl w-full max-w-md p-6">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100 mb-4">
               <div>
@@ -2062,16 +2322,16 @@ const ClientsPage: React.FC = () => {
         </div>
       )}
 
-      {/* MODAL 3: Encaisser Remboursement de Créance */}
+      {/* MODAL 3: Encaisser Remboursement de Créance (Toujours au premier plan z-[70]) */}
       {showPaymentModal && selectedCustomer && (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 bg-black/55 z-[70] flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl shadow-xl w-full max-w-md p-6">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100 mb-4">
               <div>
                 <h3 className="text-lg font-bold text-slate-800">Encaisser un Remboursement</h3>
                 <p className="text-xs text-slate-500">Règlement d'arriéré client avec impact caisse</p>
               </div>
-              <button onClick={() => setShowPaymentModal(false)} className="text-slate-400 hover:text-slate-600">
+              <button onClick={closePaymentModal} className="text-slate-400 hover:text-slate-600">
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -2174,7 +2434,7 @@ const ClientsPage: React.FC = () => {
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
                 <button
                   type="button"
-                  onClick={() => setShowPaymentModal(false)}
+                  onClick={closePaymentModal}
                   className="px-4 py-2 border border-slate-200 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-50"
                 >
                   Annuler
@@ -2202,7 +2462,7 @@ const ClientsPage: React.FC = () => {
 
       {/* MODAL 4: Quittance A5 Propre (Non vide, imprimable avec #printable-area) */}
       {activePaymentReceipt && (
-        <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 bg-black/65 z-[80] flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl shadow-2xl w-full max-w-xl max-h-[92vh] overflow-y-auto">
             {/* Barre d'action modale (cachée à l'impression) */}
             <div className="no-print p-4 border-b border-slate-100 flex items-center justify-between bg-slate-50 rounded-t-2xl">
@@ -2458,23 +2718,23 @@ const ClientsPage: React.FC = () => {
 
                   {/* SECTION TARIFICATION PERSONNALISÉE CLIENT (BRASSERIE UNIQUEMENT — PRIORITÉ 1) */}
                   {(currentSectorSlug === 'brasserie' || currentSectorSlug === 'brasserie-depot-boissons') && (
-                    <div className="bg-indigo-50/80 border border-indigo-200 rounded-2xl p-4 space-y-3">
+                    <div className="bg-emerald-50/80 border border-emerald-200 rounded-2xl p-4 space-y-3">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
-                          <Tag className="w-4 h-4 text-indigo-700" />
-                          <h4 className="font-bold text-xs uppercase tracking-wider text-indigo-900">
+                          <Tag className="w-4 h-4 text-emerald-700" />
+                          <h4 className="font-bold text-xs uppercase tracking-wider text-emerald-900">
                             Tarification Personnalisée Client (Priorité 1)
                           </h4>
                         </div>
                         <button
                           type="button"
                           onClick={() => openCustomPricesModal(activeDetailsCustomer)}
-                          className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 shadow-sm"
+                          className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition flex items-center justify-center gap-1.5 shadow-sm"
                         >
                           <SlidersHorizontal className="w-3.5 h-3.5" /> Gérer les prix personnalisés
                         </button>
                       </div>
-                      <p className="text-xs text-indigo-700 leading-relaxed">
+                      <p className="text-xs text-emerald-800 leading-relaxed">
                         Configurez des prix spécifiques pour ce client sur certains produits. Ces prix s'appliqueront en <strong>priorité absolue</strong> à la vente, indépendamment du palier de quantité atteint.
                       </p>
                     </div>
@@ -2487,16 +2747,16 @@ const ClientsPage: React.FC = () => {
                       <div>
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 mb-2.5">
                           <div>
-                            <h4 className="font-bold text-slate-800 text-xs flex items-center gap-2 uppercase tracking-wide">
+                            <h4 className="font-bold text-emerald-900 text-xs flex items-center gap-2 uppercase tracking-wide">
                               <Receipt className="w-4 h-4 text-emerald-600" />
                               Suivi des Achats à Crédit & Règlements ({creditPurchases.length})
                             </h4>
                             <p className="text-[11px] text-slate-500">
-                              Imputation FIFO automatique (anciennes dettes soldées en priorité) • Cliquez sur une ligne pour déplier le détail
+                              Historique des factures, paiements et remboursements du client.
                             </p>
                           </div>
                           <span className="text-[11px] font-semibold text-emerald-800 bg-emerald-50 px-2.5 py-0.5 rounded-full border border-emerald-200">
-                            Méthode FIFO active
+                            Imputation FIFO active
                           </span>
                         </div>
 
@@ -2508,15 +2768,15 @@ const ClientsPage: React.FC = () => {
                           <div className="space-y-2">
                             <div className="overflow-x-auto border border-slate-200 rounded-xl bg-white shadow-xs">
                               <table className="w-full text-left text-xs">
-                                <thead className="bg-slate-50 border-b border-slate-200 font-bold text-slate-700 uppercase tracking-wider text-[11px]">
+                                <thead className="bg-emerald-900 text-white border-b border-emerald-800 font-bold uppercase tracking-wider text-[11px]">
                                   <tr>
                                     <th className="px-3.5 py-2.5 whitespace-nowrap">Date Achat</th>
-                                    <th className="px-3.5 py-2.5">Réf Facture</th>
-                                    <th className="px-3.5 py-2.5 text-right whitespace-nowrap">Achat à crédit</th>
-                                    <th className="px-3.5 py-2.5 text-right whitespace-nowrap">Montant remboursé</th>
-                                    <th className="px-3.5 py-2.5 text-right whitespace-nowrap">Solde restant dû</th>
+                                    <th className="px-3.5 py-2.5">Référence Facture</th>
+                                    <th className="px-3.5 py-2.5 text-right whitespace-nowrap">Montant Créance</th>
+                                    <th className="px-3.5 py-2.5 text-right whitespace-nowrap">Montant Remboursé</th>
+                                    <th className="px-3.5 py-2.5 text-right whitespace-nowrap">Solde Restant Dû</th>
                                     <th className="px-3.5 py-2.5 text-center">Statut</th>
-                                    <th className="px-3.5 py-2.5 text-center">Détail</th>
+                                    <th className="px-3.5 py-2.5 text-center">Actions</th>
                                   </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100">
@@ -2585,11 +2845,84 @@ const ClientsPage: React.FC = () => {
                                           </td>
                                         </tr>
 
-                                        {/* Ligne Dépliée : Détail des règlements imputés */}
+                                        {/* Sous-lignes permanentes de remboursements immédiatement sous la facture */}
+                                        {inv.payments_imputes.length > 0 ? (
+                                          inv.payments_imputes.map((pi: ImputedPayment, pIdx: number) => (
+                                            <tr key={`sub-${pi.payment_id}-${pIdx}`} className="bg-emerald-50/45 border-b border-emerald-100/80 text-[11px]">
+                                              <td className="px-3.5 py-2 pl-7 text-emerald-900 whitespace-nowrap">
+                                                <span className="inline-flex items-center gap-1.5">
+                                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                                  <span>{formatBeninDate(pi.payment_date)}</span>
+                                                </span>
+                                              </td>
+                                              <td className="px-3.5 py-2 text-emerald-900 font-medium">
+                                                Remboursement • <span className="font-semibold">{pi.payment_method}</span>
+                                                {pi.reference && pi.reference !== '-' && (
+                                                  <span className="ml-1.5 font-mono text-[10px] text-emerald-700">({pi.reference})</span>
+                                                )}
+                                              </td>
+                                              <td className="px-3.5 py-2 text-right text-slate-400">—</td>
+                                              <td className="px-3.5 py-2 text-right font-mono font-bold text-emerald-700 whitespace-nowrap">
+                                                +{fmt(pi.montant_impute)}
+                                              </td>
+                                              <td className="px-3.5 py-2 text-right text-slate-400">—</td>
+                                              <td className="px-3.5 py-2 text-center">
+                                                <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100/80 px-2 py-0.5 rounded-full">
+                                                  Encaissé
+                                                </span>
+                                              </td>
+                                              <td className="px-3.5 py-2 text-center">
+                                                <button
+                                                  type="button"
+                                                  onClick={(e) => {
+                                                    e.stopPropagation()
+                                                    const orig = (custInfo.payments || []).find((p: DebtPayment) => p.id === pi.payment_id)
+                                                    if (orig) {
+                                                      setActivePaymentReceipt({
+                                                        payment: orig,
+                                                        customer: activeDetailsCustomer,
+                                                        debt: custInfo.debts[0] || null,
+                                                      })
+                                                    }
+                                                  }}
+                                                  className="px-2 py-0.5 bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded text-[10px] font-bold inline-flex items-center gap-1 transition"
+                                                >
+                                                  <Printer className="w-2.5 h-2.5" /> Reçu
+                                                </button>
+                                              </td>
+                                            </tr>
+                                          ))
+                                        ) : (
+                                          <tr className="bg-slate-50/40 border-b border-slate-100 text-[11px]">
+                                            <td colSpan={7} className="px-3.5 py-1.5 pl-7 text-slate-400 italic">
+                                              Aucun remboursement enregistré
+                                            </td>
+                                          </tr>
+                                        )}
+
+                                        {/* Ligne Dépliée : Synthèse détaillée originale de la facture */}
                                         {isExpanded && (
-                                          <tr className="bg-slate-50/80 border-b border-slate-200">
+                                          <tr className="bg-emerald-50/25 border-b border-emerald-200/70">
                                             <td colSpan={7} className="p-3 pl-6 sm:pl-8">
-                                              <div className="bg-white rounded-xl border border-slate-200 p-3 shadow-xs space-y-2">
+                                              <div className="bg-white rounded-xl border border-emerald-200/80 p-3 shadow-xs space-y-2.5">
+                                                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                                                  <div className="p-2 rounded-lg bg-slate-50 border border-slate-100">
+                                                    <span className="text-[10px] text-slate-500 block">Montant TTC original</span>
+                                                    <strong className="font-mono text-slate-900">{fmt(inv.montant_ttc ?? inv.montant_initial)}</strong>
+                                                  </div>
+                                                  <div className="p-2 rounded-lg bg-emerald-50/70 border border-emerald-100">
+                                                    <span className="text-[10px] text-emerald-700 block">Paiement immédiat</span>
+                                                    <strong className="font-mono text-emerald-800">{fmt(inv.paiement_immediat ?? 0)}</strong>
+                                                  </div>
+                                                  <div className="p-2 rounded-lg bg-amber-50/70 border border-amber-100">
+                                                    <span className="text-[10px] text-amber-800 block">Créance initiale</span>
+                                                    <strong className="font-mono text-amber-900">{fmt(inv.montant_initial)}</strong>
+                                                  </div>
+                                                  <div className="p-2 rounded-lg bg-rose-50/70 border border-rose-100">
+                                                    <span className="text-[10px] text-rose-700 block">Solde restant dû</span>
+                                                    <strong className="font-mono text-rose-700">{fmt(inv.solde_restant)}</strong>
+                                                  </div>
+                                                </div>
                                                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 border-b border-slate-100 pb-1.5">
                                                   <span className="text-[11px] font-bold text-slate-700 uppercase flex items-center gap-1.5">
                                                     <DollarSign className="w-3.5 h-3.5 text-emerald-600" />
@@ -2674,10 +3007,10 @@ const ClientsPage: React.FC = () => {
                                     )
                                   })}
                                 </tbody>
-                                <tfoot className="bg-slate-100/90 font-bold border-t-2 border-slate-300 text-slate-900 text-[11px]">
+                                <tfoot className="bg-emerald-50/90 font-bold border-t-2 border-emerald-200 text-slate-900 text-[11px]">
                                   <tr>
-                                    <td colSpan={2} className="px-3.5 py-2.5 uppercase font-black text-slate-800">
-                                      TOTAL ({creditPurchases.length} achat{creditPurchases.length > 1 ? 's' : ''})
+                                    <td colSpan={2} className="px-3.5 py-2.5 uppercase font-black text-emerald-950">
+                                      TOTAL GÉNÉRAL ({creditPurchases.length} achat{creditPurchases.length > 1 ? 's' : ''})
                                     </td>
                                     <td className="px-3.5 py-2.5 text-right font-mono font-black text-slate-900 whitespace-nowrap">
                                       {fmt(creditPurchases.reduce((s, p) => s + p.montant_initial, 0))}
@@ -2709,7 +3042,7 @@ const ClientsPage: React.FC = () => {
 
       {/* MODAL 6: Situation Globale Imprimable (Relevé Compte Professionnel avec Filtre Période & Report Solde) */}
       {activeGlobalStatement && (
-        <div className="fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 bg-black/65 z-[75] flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl shadow-2xl w-full max-w-4xl max-h-[94vh] overflow-y-auto">
             {/* Header Actions & Filtre par Période (cachés à l'impression) */}
             <div className="no-print p-4 border-b border-slate-200 bg-slate-50 rounded-t-2xl space-y-3">
